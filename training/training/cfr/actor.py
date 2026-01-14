@@ -128,5 +128,4 @@ if __name__ == "__main__":
     
     actor1.traverse_dfs(True)
 
-
     print('Done with with debug')

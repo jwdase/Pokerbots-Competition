@@ -57,4 +57,4 @@ class Training:
 if __name__ == "__main__":
     actor = Actor(ValueNetwork())
     training = Training(actor)
-    training.run_actor(100)
+    training.run_actor(1)

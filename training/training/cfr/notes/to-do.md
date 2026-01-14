@@ -17,3 +17,6 @@
 
 1. Accelerate game state files (Make significantly faster)
     - Move Game State to C++ and have communicate with python
+
+## State-Drawing
+
