@@ -20,12 +20,11 @@ import torch
 from ranking import best_holdem_hand_from_hole3_and_board
 from config import CARDS, RANK_TO_INT, SUIT_TO_INT
 
-RAISE_AMOUNT = 50
+RAISE_AMOUNT = 100
 
 
 class Street:
     """Represents Progression State"""
-    
     PREFLOP = 0
     FLOP = 1
     POSTFLOP = 2
@@ -36,7 +35,7 @@ class Street:
 class GameState:
     """Represents Each Game State"""
 
-    def __init__(self, start):
+    def __init__(self, start, key=None):
         # Card information
         cards = random.sample(CARDS, 10)
         self.p1_hole, self.p2_hole, self.board = cards[0:3], cards[3:6], cards[6:]
@@ -48,12 +47,43 @@ class GameState:
         self.history = tuple()
         self.current_player = start
 
+        # Key for hast-table
+        self.key = key
+        self.probs = {}
+
         if start == 1:
             self.pip = {1: 1, 2: 2}
             self.stack = {1: 399, 2: 398}
         else:
             self.pip = {1: 2, 2: 1}
             self.stack = {1: 398, 2: 399}
+
+    def clone(self):
+        """Cheap copy of the current state (no deepcopy, no re-deal)."""
+        new_state = object.__new__(GameState)  # bypass __init__
+
+        # Card information (copy containers)
+        new_state.p1_hole = list(self.p1_hole)          # list because you pop() in update_card
+        new_state.p2_hole = list(self.p2_hole)
+        new_state.board = tuple(self.board)             # you slice, so tuple is fine
+        new_state.board_visable = tuple(self.board_visable)
+
+        # Game state
+        new_state.dealer = self.dealer
+        new_state.street = self.street
+        new_state.history = tuple(self.history)
+        new_state.current_player = self.current_player
+
+        # Hash / misc
+        new_state.key = self.key
+        new_state.probs = {}  # reset cache like you do in make_move()
+
+        # Money state (copy dicts)
+        new_state.pip = dict(self.pip)
+        new_state.stack = dict(self.stack)
+
+        return new_state
+
 
     @property
     def pot(self):
@@ -128,9 +158,10 @@ class GameState:
         assert move in self.get_valid_moves(), f"Move: {move} is not Valid"
 
         # Copy and update state for new player
-        new_state = copy.deepcopy(self)
+        new_state = self.clone()
         new_state.current_player = 3 - new_state.current_player
         new_state.history += (move,)
+        new_state.probs = {}
 
         if move in ("CALL", "RAISE"):
             new_state.handle_raise_check(move, self.current_player)
@@ -216,11 +247,13 @@ class GameState:
         )
 
         # Can Fold, Call or Raise if we are behind in betting
-        if opp_pip - my_pip > 0:
+        if opp_pip - my_pip > 0 and my_stack > RAISE_AMOUNT:
             return ("FOLD", "CALL", "RAISE")
+        if opp_pip - my_pip > 0:
+            return ("FOLD", "CALL")
 
         # Need to bet while behind
-        return ["CHECK", "RAISE"] if my_stack > 0 else ["CHECK"]
+        return ["CHECK", "RAISE"] if my_stack > RAISE_AMOUNT else ["CHECK"]
 
     def __str__(self):
         x = f"Street: {self.street}\n"
@@ -231,6 +264,7 @@ class GameState:
         x += f"Board: {self.board}\n"
         x += f"Board Visable: {self.board_visable}\n"
         x += f"Dealer: {self.dealer}\n"
+        x += f"Wealth: {self.stack}"
         return x
 
     def __repr__(self):
@@ -255,7 +289,6 @@ class GameState:
 
     def to_tensor_pot(self):
         """Encodes the amount in pot, normalized"""
-
         my_stack = self.stack[self.current_player]
         opp_stack = self.stack[3 - self.current_player]
         my_pip = self.pip[self.current_player]
@@ -289,13 +322,13 @@ class GameState:
     def to_tensor_bet(self):
         """Encodes whether bets have occured"""
         return torch.ones(8)
-                
+
     def to_tensor(self):
         return {
             "hole_cards": self.to_tensor_cards(
                 self.p1_hole if self.current_player == 1 else self.p2_hole, 3
             ),
-            "board_cards": self.to_tensor_cards(self.board_visable, 5),
+            "board_cards": self.to_tensor_cards(self.board_visable, 6),
             "pot_info": self.to_tensor_pot(),
             "position_info": self.to_tensor_pos(),
             "bet_occured" : self.to_tensor_bet(),

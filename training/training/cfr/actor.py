@@ -3,6 +3,8 @@ import random
 from state import GameState
 from network import ValueNetwork
 
+from config import ACT_TO_INDEX, MOVES
+
 class Actor:
     def __init__(self, network):
         self.network = network
@@ -12,60 +14,90 @@ class Actor:
         """Takes in a new network and updates current"""
         self.network = network
 
-    def cfr_from_root(self, debug=False):
-        """ Sets up sampling for start of game - 1 refers to self """
-        start = random.randint(1, 2)
-        game = GameState(start)
+    def traverse_dfs(self, debug):
+        """Same code as traverse just dfs"""
 
-        return self.traverse(game, start, debug)
+        # Create an initial state, fill queue
+        key = 0
+        traverser = random.randint(1, 2)
+        state = GameState(traverser, key)
+        stack = [(state, False)]
+        value = {}
 
-    def traverse(self, game_state, traversing_player, debug):
-        """ Runs the cfr training loop returns the utility of the state"""
-        if debug:
-            print(game_state)
-
-        is_terminal, reward, recipient = game_state.is_terminal()
-
-        if is_terminal is True:
-            return reward if recipient == traversing_player else -reward
-
-        # Update current state
-        possible_moves = game_state.get_valid_moves()
-        current_player = game_state.current_player
-
-        # Exploratory on actions
-        if current_player == traversing_player:
-            x = []
-            pi = self.regret_matching(game_state.to_tensor(), possible_moves)
-
-            # Travel down all nodes
-            node_value = 0
-            for action, prob in pi.items():
-                value = self.traverse(
-                    game_state.make_move(action), traversing_player, debug
-                    )
-
-                x.append((action, value))
-                node_value += value * prob 
-
-            game_vec = game_state.to_tensor()
-
-            # Save data
-            for action, val in x:
-                self.advantage_memory.append(
-                    (game_vec, action, val - node_value)
-                )
+        while stack:
+            # Remove last element from queue
+            current_node, done = stack.pop()
             
-            # To be passed back up
-            return node_value
+            # Move for debugging start
+            if debug:
+                print(current_node)
 
-        # MC Sampling for other players actions
-        else:
-            pi = self.regret_matching(game_state.to_tensor(), possible_moves)
-            action = self.sample_action(pi)
+            # Option 1: terminal node and do not get children
+            is_terminal, reward, recipient = current_node.is_terminal()
 
-            return self.traverse(game_state.make_move(action), traversing_player, debug)
+            if is_terminal is True:
+                value[current_node.key] = reward if recipient == traverser else -reward
+                continue
 
+            # Option 2: Done, we can pass in all children values
+            if done:
+                # Update regrets using values from children
+                if current_node.current_player == traverser:
+                    game_vec = current_node.to_tensor()
+
+                    node_val = 0
+                    values = [0] * len(MOVES)
+
+                    # Put in vector
+                    for action, (prob, child_key) in current_node.probs.items():
+                        node_val += (prob * value[child_key])
+                        values[ACT_TO_INDEX[action]] = value[child_key]
+
+                    self.advantage_memory.append(
+                        (game_vec, [max(0, val - node_val) for val in values])
+                    )
+                    # Store this node's value for parent
+                    value[current_node.key] = node_val
+                
+                # For non-traverser, just propagate child value
+                else:
+                    # Should have exactly one child tracked
+                    if current_node.probs:
+                        _, child_key = list(current_node.probs.values())[0]
+                        value[current_node.key] = value[child_key]
+
+            # Option 3: Explore the neighbors of the node
+            else:
+                stack.append((current_node, True))
+
+                # If traversing player == current, sample all actions
+                if current_node.current_player == traverser:
+                    pi = self.regret_matching(current_node.to_tensor(), current_node.get_valid_moves())
+
+                    # Sample All Actions
+                    for action, prob in pi.items():
+                        key += 1
+                        new_game = current_node.make_move(action)
+                        new_game.key = key
+
+                        # Add child to stack
+                        stack.append((new_game, False))
+
+                        # Update children
+                        current_node.probs[action] = (prob, key)
+                
+                # If non traversing player just use one action sampled
+                else:
+                    action = self.sample_action(self.regret_matching(current_node.to_tensor(), current_node.get_valid_moves()))
+                    key += 1
+                    new_game = current_node.make_move(action)
+                    new_game.key = key
+
+                    stack.append((new_game, False))
+
+                    # Save value for back propogation
+                    current_node.probs[action] = (1.0, key)
+                    
     def regret_matching(self, game_state, possible_moves):
         """ 
         Get's regrets from network and returns actions with proboabilities
@@ -92,7 +124,9 @@ class Actor:
 
 if __name__ == "__main__":
     actor1 = Actor(ValueNetwork())
-    actor1.cfr_from_root(debug=True)
+
+    
+    actor1.traverse_dfs(True)
+
 
     print('Done with with debug')
-

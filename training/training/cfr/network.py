@@ -27,7 +27,7 @@ class ValueNetwork(nn.Module):
 
         # Input Dimensions: Hole: 48; Board: 96
         self.input_hole = nn.Linear(48, 64)
-        self.input_board = nn.Linear(80, 64)
+        self.input_board = nn.Linear(96, 64)
 
         # Input Dimension: State (Bet: 8; Pot: 6; Pos: 2) 16
         self.input_state = nn.Linear(16, 64)
@@ -49,10 +49,11 @@ class ValueNetwork(nn.Module):
         # Values for network
         self.relu = nn.ReLU()
 
-    def forward(self, state_dict):
+    def sing_forward(self, state_dict):
         # Embed Cards -> [B, 48] for hole; [B, 80] for board
         hole_embed = self.card_embedder(state_dict["hole_cards"]).flatten(0)
         board_embed = self.card_embedder(state_dict["board_cards"]).flatten(0)
+
 
         # Input into board
         x_hole = self.input_hole(hole_embed)
@@ -79,7 +80,7 @@ class ValueNetwork(nn.Module):
         """Gets the regrets for each action"""
 
         with torch.no_grad():
-            logits = self.forward(state).squeeze(0)
+            logits = self.sing_forward(state).squeeze(0)
 
         return {action: logits[i].item() for i, action in enumerate(MOVES)}
 
