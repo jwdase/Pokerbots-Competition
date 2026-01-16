@@ -402,7 +402,7 @@ def history_update(state, new_move):
 
     # Option 2: Right left and add new move, no lengthening of history
     else:
-        state[TensorIndex.HISTORY_START : TensorIndex.HISTORY_END - 1] = state[TensorIndex.HISTORY_START + 1: TensorIndex.HISTORY_END]
+        state[TensorIndex.HISTORY_START : TensorIndex.HISTORY_END - 1] = state[TensorIndex.HISTORY_START + 1: TensorIndex.HISTORY_END].clone()
         state[TensorIndex.HISTORY_END - 1] = new_move
 
 def make_move_interactive(state, enc):
