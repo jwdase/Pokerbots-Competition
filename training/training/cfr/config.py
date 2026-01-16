@@ -1,7 +1,7 @@
 CARDS = tuple(num + suit for num in "23456789TJQKA" for suit in "HASD")
 
-NUM_CARDS = [i for i in range(52)]
-EMPTY_CARD = 53
+NUM_CARDS = [i for i in range(0, 52)]
+EMPTY_CARD = 52
 
 MOVES = ("CHECK", "CALL", "FOLD", "RAISE", "REVEAL_0", "REVEAL_1", "REVEAL_2")
 
