@@ -1,7 +1,7 @@
 import torch
 import torch.nn as nn
 
-from config import MOVES
+from config import NUM_MOVES
 
 
 class CardEmbedder(nn.Module):
@@ -44,7 +44,7 @@ class ValueNetwork(nn.Module):
         self.fc1 = nn.Linear(128, 64)
         self.fc2 = nn.Linear(64, 64)
         self.fc3 = nn.Linear(64, 64)
-        self.output = nn.Linear(64, len(MOVES))
+        self.output = nn.Linear(64, NUM_MOVES)
 
         # Values for network
         self.relu = nn.ReLU()
@@ -82,7 +82,7 @@ class ValueNetwork(nn.Module):
         with torch.no_grad():
             logits = self.sing_forward(state).squeeze(0)
 
-        return {action: logits[i].item() for i, action in enumerate(MOVES)}
+        return {action: logits[i].item() for i, action in enumerate(NUM_MOVES)}
 
 if __name__ == "__main__":
     network = ValueNetwork()
