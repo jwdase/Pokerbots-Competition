@@ -362,11 +362,8 @@ class ValueNetwork(nn.Module):
         Expects dict from GameState.to_tensor().
         """
         # Unwrap dict
-        hole = states_dict['hole_cards'] # [..., 3] (Rank, Suit encoded? No, state.py to_tensor_cards returns 1D tensors of encoded ints?)
-                                         # state.py: to_tensor_cards returns [length, 2] (Rank, Suit) encoded.
-                                         # Wait, check state.py L283: return torch.tensor(deck, dtype=torch.long) where deck is list of tuples.
-                                         # So shape is indeed [length, 2].
-        
+        hole = states_dict['hole_cards'] # [..., 3]
+            
         board = states_dict['board_cards']
         
         # Aggregate scalars
@@ -395,11 +392,7 @@ class ValueNetwork(nn.Module):
              board = board.unsqueeze(0).unsqueeze(0)
              scalar = scalar.unsqueeze(0).unsqueeze(0)
              if stage is not None: stage = stage.unsqueeze(0).unsqueeze(0)
-        elif hole.dim() == 3: # [Seq, 3, 2] or [Batch, 3, 2]? 
-             # likely [Batch, 3, 2] if batching without sequence? 
-             # But our network expects [Batch, Seq, ...]. 
-             # Let's assume input to get_regrets is usually single state from actor?
-             # Actor calls current_node.to_tensor(). This is single state.
+        elif hole.dim() == 3:
              pass
 
         with torch.no_grad():
