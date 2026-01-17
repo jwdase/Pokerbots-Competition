@@ -124,68 +124,160 @@ class TransformerBlock(nn.Module):
         return x
 
 
-class AttentionPooling(nn.Module):
-    """Learnable attention pooling to aggregate sequence into single vector"""
-    def __init__(self, d_model):
+class MultiHeadAttentionPooling(nn.Module):
+    """
+    Multi-Head Attention Pooling to aggregate a sequence/set of vectors into a single vector.
+    """
+    def __init__(self, d_model, n_heads=4):
         super().__init__()
+        self.d_model = d_model
+        self.n_heads = n_heads
+        self.head_dim = d_model // n_heads
+        
         self.query = nn.Parameter(torch.randn(1, 1, d_model))
-        self.key_proj = nn.Linear(d_model, d_model, bias=False)
-        self.value_proj = nn.Linear(d_model, d_model, bias=False)
-        self.scale = d_model ** -0.5
+        self.k_proj = nn.Linear(d_model, d_model, bias=False)
+        self.v_proj = nn.Linear(d_model, d_model, bias=False)
+        self.out_proj = nn.Linear(d_model, d_model, bias=False)
+        self.scale = self.head_dim ** -0.5
 
-    def forward(self, x):
+    def forward(self, x, mask=None):
         # x: [batch, seq_len, d_model]
-        batch_size = x.shape[0]
+        curr_batch_size = x.shape[0]
 
-        # Expand query for batch
-        q = self.query.expand(batch_size, -1, -1)  # [batch, 1, d_model]
-        k = self.key_proj(x)  # [batch, seq_len, d_model]
-        v = self.value_proj(x)  # [batch, seq_len, d_model]
+        # Expand query: [batch, 1, d_model]
+        q = self.query.expand(curr_batch_size, -1, -1)
+        
+        # Project K, V
+        k = self.k_proj(x)
+        v = self.v_proj(x)
+        
+        # Reshape for heads: [batch, seq_len/1, n_heads, head_dim] -> [batch, n_heads, seq, head_dim]
+        q = q.reshape(curr_batch_size, 1, self.n_heads, self.head_dim).permute(0, 2, 1, 3)
+        k = k.reshape(curr_batch_size, -1, self.n_heads, self.head_dim).permute(0, 2, 1, 3)
+        v = v.reshape(curr_batch_size, -1, self.n_heads, self.head_dim).permute(0, 2, 1, 3)
+        
+        # Attention scores: [batch, n_heads, 1, seq_len]
+        attn = torch.matmul(q, k.transpose(-2, -1)) * self.scale
+        
+        if mask is not None:
+             # mask: [batch, seq_len] -> [batch, 1, 1, seq_len]
+             mask_expanded = mask.unsqueeze(1).unsqueeze(1)
+             attn = attn.masked_fill(mask_expanded == 0, float('-inf'))
 
-        # Compute attention weights
-        attn = torch.matmul(q, k.transpose(-2, -1)) * self.scale  # [batch, 1, seq_len]
         attn = F.softmax(attn, dim=-1)
+        
+        # Weighted sum: [batch, n_heads, 1, head_dim]
+        out = torch.matmul(attn, v)
+        
+        # Concatenate heads: [batch, 1, d_model]
+        out = out.transpose(1, 2).reshape(curr_batch_size, 1, self.d_model)
+        
+        return self.out_proj(out).squeeze(1)
 
-        # Weighted sum
-        out = torch.matmul(attn, v)  # [batch, 1, d_model]
-        return out.squeeze(1)  # [batch, d_model]
+
+class StateEmbedder(nn.Module):
+    """
+    Hierarchical Attention Pooling State Embedder.
+    Inputs: 
+        - Hole Cards [Batch, 3, 2] (Rank, Suit)
+        - Board Cards [Batch, 4, 2] (Rank, Suit)
+        - Scalars [Batch, 5]
+    Output: 
+        - State Vector [Batch, d_model]
+    """
+    def __init__(self, d_model=256):
+        super().__init__()
+        self.d_model = d_model
+        
+        # 1. Feature Extraction
+        self.card_embedder = CardEmbedder() # Outputs 16 dim
+        # 6 (pot) + 2 (pos) + 8 (bet) = 16 scalars
+        self.scalar_encoder = nn.Linear(16, d_model) 
+
+        # Projections to d_model for pooling
+        self.card_to_model = nn.Linear(16, d_model)
+
+        # 2. Level 1 Pooling (Individual Sets)
+        self.hole_pool = MultiHeadAttentionPooling(d_model)
+        self.board_pool = MultiHeadAttentionPooling(d_model)
+        
+        # 3. Type Embeddings (Hole, Board, Scalars)
+        self.type_embedding = nn.Embedding(3, d_model)
+        
+        # 4. Level 2 Pooling (Total State)
+        self.final_pool = MultiHeadAttentionPooling(d_model)
+
+    def forward(self, hole_cards, board_cards, scalars):
+        # hole_cards: [B, 3, 2]
+        # board_cards: [B, 4, 2]
+        # scalars: [B, 16]
+        
+        batch_size = hole_cards.shape[0]
+
+        # --- Embed Cards ---
+        # [B, 3, 16]
+        h_emb = self.card_embedder(hole_cards)
+        # [B, 4, 16]
+        b_emb = self.card_embedder(board_cards)
+        
+        # Project to d_model
+        h_emb = self.card_to_model(h_emb) # [B, 3, d_model]
+        b_emb = self.card_to_model(b_emb) # [B, 4, d_model]
+        
+        # --- Level 1 Pooling ---
+        h_vec = self.hole_pool(h_emb) # [B, d_model]
+        b_vec = self.board_pool(b_emb) # [B, d_model]
+        
+        # --- Embed Scalars ---
+        s_vec = self.scalar_encoder(scalars) # [B, d_model]
+        
+        # --- Add Type Embeddings ---
+        # 0: Hole, 1: Board, 2: Scalars
+        # [1, d_model] via broadcasting behavior or explicit index
+        type_h = self.type_embedding(torch.tensor(0, device=hole_cards.device))
+        type_b = self.type_embedding(torch.tensor(1, device=board_cards.device))
+        type_s = self.type_embedding(torch.tensor(2, device=scalars.device))
+        
+        h_vec = h_vec + type_h
+        b_vec = b_vec + type_b
+        s_vec = s_vec + type_s
+        
+        # --- Level 2 Pooling (Fusion) ---
+        # Stack: [B, 3, d_model]
+        stack = torch.stack([h_vec, b_vec, s_vec], dim=1)
+        
+        # Final pool
+        state_vec = self.final_pool(stack) # [B, d_model]
+        
+        return state_vec
 
 
 class ValueNetwork(nn.Module):
     """
     Architecture:
-    - Input: Sequence of game states [batch, seq_len, state_dim=117]
-    - State embedding + Stage embedding + RoPE (rotary-embedding-torch)
-    - Transformer blocks (Multi-Head Attention + SwiGLU FFN)
-    - Attention pooling (learnable aggregation)
-    - Value head (scalar output)
-
-    Hyperparameters:
-    - d_model: 128 (embedding dimension)
-    - n_heads: 4 (attention heads)
-    - n_layers: 2-3 (transformer blocks)
-    - dropout: 0.1
+    - Input: Structured game state components
+    - Hierarchical Attention Pooling (StateEmbedder)
+    - Transformer blocks (Sequence History)
+    - Attention pooling (Sequence Aggregation)
+    - Advantage/Regret Head (Vector output)
     """
 
     def __init__(
         self,
-        state_dim=117,
-        d_model=128,
-        n_heads=4,
-        n_layers=2,
+        d_model=256,
+        n_heads=8,
+        n_layers=4,
         dropout=0.1,
         max_seq_len=128,
     ):
         super().__init__()
 
-        self.state_dim = state_dim
         self.d_model = d_model
 
-        # State embedding: 117-dim -> d_model
-        self.state_embedding = nn.Linear(state_dim, d_model)
+        # New Hierarchical State Embedder
+        self.state_embedder = StateEmbedder(d_model)
 
         # Stage embedding: 4 stages (preflop, post-flop, turn, river)
-        # 0: preflop, 1: post-flop (after discard), 2: turn, 3: river
         self.stage_embedding = nn.Embedding(4, d_model)
 
         # Transformer blocks
@@ -198,14 +290,15 @@ class ValueNetwork(nn.Module):
         self.final_norm = RMSNorm(d_model)
 
         # Attention pooling to aggregate sequence
-        self.attention_pooling = AttentionPooling(d_model)
+        self.attention_pooling = MultiHeadAttentionPooling(d_model, n_heads)
 
-        # Value head: d_model -> 1 (scalar value)
-        self.value_head = nn.Sequential(
+        # Regret/Advantage head: d_model -> 7 (Vector of regrets for MOVES)
+        # MOVES = CHECK, CALL, FOLD, RAISE, REVEAL_0, REVEAL_1, REVEAL_2
+        self.advantage_head = nn.Sequential(
             RMSNorm(d_model),
-            nn.Linear(d_model, d_model // 2),
+            nn.Linear(d_model, d_model),
             nn.SiLU(),
-            nn.Linear(d_model // 2, 1),
+            nn.Linear(d_model, 7), # Output 7 values
         )
 
         # Initialize weights
@@ -220,23 +313,28 @@ class ValueNetwork(nn.Module):
         elif isinstance(module, nn.Embedding):
             torch.nn.init.normal_(module.weight, mean=0.0, std=0.02)
 
-    def forward(self, states, stage_indices=None, mask=None):
+    def forward(self, hole_cards, board_cards, scalars, stage_indices=None, mask=None):
         """
-        Forward pass
-
         Args:
-            states: [batch, seq_len, state_dim=117] - Sequence of game states
-            stage_indices: [batch, seq_len] - Stage indices (0=preflop, 1=post-flop, 2=turn, 3=river)
-                          If None, assumes all states are from the same stage
-            mask: [batch, seq_len] - Attention mask (1=attend, 0=ignore)
-
-        Returns:
-            value: [batch, 1] - Scalar value estimate
+            hole_cards: [batch, seq_len, 3, 2]
+            board_cards: [batch, seq_len, 4, 2]
+            scalars: [batch, seq_len, 16]
+            stage_indices: [batch, seq_len]
+            mask: [batch, seq_len]
         """
-        batch_size, seq_len, _ = states.shape
-
+        batch_size, seq_len, _, _ = hole_cards.shape
+        
+        # Flatten sequence for embedding: [batch * seq, ...]
+        hole_flat = hole_cards.view(-1, 3, 2)
+        board_flat = board_cards.view(-1, 4, 2)
+        scalars_flat = scalars.reshape(-1, 16)
+        
         # Embed states
-        x = self.state_embedding(states)  # [batch, seq_len, d_model]
+        # [batch * seq, d_model]
+        x = self.state_embedder(hole_flat, board_flat, scalars_flat)
+        
+        # Reshape back to sequence: [batch, seq, d_model]
+        x = x.view(batch_size, seq_len, self.d_model)
 
         # Add stage embeddings
         if stage_indices is not None:
@@ -251,26 +349,70 @@ class ValueNetwork(nn.Module):
         x = self.final_norm(x)
 
         # Attention pooling: [batch, seq_len, d_model] -> [batch, d_model]
-        pooled = self.attention_pooling(x)
+        pooled = self.attention_pooling(x, mask)
 
-        # Value head: [batch, d_model] -> [batch, 1]
-        value = self.value_head(pooled)
+        # Advantage head: [batch, d_model] -> [batch, 7]
+        values = self.advantage_head(pooled)
 
-        return value
+        return values
 
-    def get_value(self, states, stage_indices=None):
-        """Convenience method for inference"""
+    def get_regrets(self, states_dict):
+        """
+        Convenience method for inference.
+        Expects dict from GameState.to_tensor().
+        """
+        # Unwrap dict
+        hole = states_dict['hole_cards'] # [..., 3] (Rank, Suit encoded? No, state.py to_tensor_cards returns 1D tensors of encoded ints?)
+                                         # state.py: to_tensor_cards returns [length, 2] (Rank, Suit) encoded.
+                                         # Wait, check state.py L283: return torch.tensor(deck, dtype=torch.long) where deck is list of tuples.
+                                         # So shape is indeed [length, 2].
+        
+        board = states_dict['board_cards']
+        
+        # Aggregate scalars
+        # state.py keys: 'pot_info' [6], 'position_info' [2], 'bet_occured' [8]
+        # We need to concatenate them to [16]
+        
+        # Check if batch dim exists
+        if 'scalars' in states_dict:
+             # If passed pre-processed
+             scalar = states_dict['scalars']
+        else:
+             p1 = states_dict['pot_info']
+             p2 = states_dict['position_info']
+             p3 = states_dict['bet_occured']
+             
+             # If these are single tensors [D], concat dim 0. If batch [B, D], concat dim 1.
+             dim = -1
+             scalar = torch.cat([p1, p2, p3], dim=dim)
+
+        stage = states_dict.get('stage_indices', None)
+        
+        # Ensure batch/seq dims
+        # If single state, hole is [3, 2]. We need [1, 1, 3, 2]
+        if hole.dim() == 2: 
+             hole = hole.unsqueeze(0).unsqueeze(0)
+             board = board.unsqueeze(0).unsqueeze(0)
+             scalar = scalar.unsqueeze(0).unsqueeze(0)
+             if stage is not None: stage = stage.unsqueeze(0).unsqueeze(0)
+        elif hole.dim() == 3: # [Seq, 3, 2] or [Batch, 3, 2]? 
+             # likely [Batch, 3, 2] if batching without sequence? 
+             # But our network expects [Batch, Seq, ...]. 
+             # Let's assume input to get_regrets is usually single state from actor?
+             # Actor calls current_node.to_tensor(). This is single state.
+             pass
+
         with torch.no_grad():
-            value = self.forward(states, stage_indices)
-        return value.item() if value.numel() == 1 else value.squeeze(-1)
+            regrets = self.forward(hole, board, scalar, stage)
+        
+        return regrets.squeeze(0) if regrets.shape[0] == 1 else regrets
 
 if __name__ == "__main__":
 
     network = ValueNetwork(
-        state_dim=117,
-        d_model=128,
-        n_heads=4,
-        n_layers=2,
+        d_model=256,
+        n_heads=8,
+        n_layers=4,
         dropout=0.1,
         max_seq_len=128,
     )
@@ -281,70 +423,61 @@ if __name__ == "__main__":
     print(f"\nModel Size:")
     print(f"  Total parameters: {total_params:,}")
     print(f"  Trainable parameters: {trainable_params:,}")
-    print(f"  Model size: ~{total_params * 4 / 1024:.2f} KB (float32)")
 
-    # Example 1: Single state (batch=1, seq_len=1)
+    # Example 1: Single Sequence
     print("\n" + "-" * 80)
-    print("Example 1: Single State")
+    print("Example 1: Single Game Sequence")
     print("-" * 80)
-    state = torch.randn(1, 1, 117)  # [batch=1, seq_len=1, state_dim=117]
-    stage_idx = torch.tensor([[1]])  # Post-flop stage
-    value = network(state, stage_idx)
-    print(f"Input shape: {state.shape}")
-    print(f"Stage: {stage_idx.item()} (1=post-flop)")
-    print(f"Output value: {value.item():.4f}")
-
-    # Example 2: Sequence of states (batch=1, seq_len=8)
-    print("\n" + "-" * 80)
-    print("Example 2: Sequence of States (Full Game History)")
-    print("-" * 80)
-    batch_size = 1
+    
+    batch_size = 2
     seq_len = 8
-    states_seq = torch.randn(batch_size, seq_len, 117)
-    # Stage indices: [preflop, preflop, post-flop, post-flop, turn, turn, river, river]
-    stage_indices = torch.tensor([[0, 0, 1, 1, 2, 2, 3, 3]])
-    value_seq = network(states_seq, stage_indices)
-    print(f"Input shape: {states_seq.shape}")
-    print(f"Stages: {stage_indices.squeeze().tolist()}")
-    print(f"  0=preflop, 1=post-flop, 2=turn, 3=river")
-    print(f"Output value: {value_seq.item():.4f}")
+    
+    # Random card indices (Rank: 0-13, Suit: 0-4)
+    hole_cards = torch.randint(0, 14, (batch_size, seq_len, 3, 2))
+    hole_cards[..., 1] = torch.randint(0, 5, (batch_size, seq_len, 3)) # constrain suits
+    
+    board_cards = torch.randint(0, 14, (batch_size, seq_len, 4, 2))
+    board_cards[..., 1] = torch.randint(0, 5, (batch_size, seq_len, 4))
+    
+    scalars = torch.randn(batch_size, seq_len, 16)
+    stage_indices = torch.randint(0, 4, (batch_size, seq_len))
+    
+    regrets = network(hole_cards, board_cards, scalars, stage_indices)
+    
+    print(f"Input batch: {batch_size}, seq_len: {seq_len}")
+    print(f"Hole Cards: {hole_cards.shape}")
+    print(f"Board Cards: {board_cards.shape}")
+    print(f"Output Regrets: {regrets.shape}") # Should be [Batch, 7]
+    print(f"Values: {regrets[0].tolist()}")
 
-    # Example 3: Batch processing
+    # Example 2: Permutation Invariance Check
     print("\n" + "-" * 80)
-    print("Example 3: Batch Processing (Multiple Games)")
+    print("Example 2: Permutation Invariance Check (Hole Cards)")
     print("-" * 80)
-    batch_size = 4
-    seq_len = 6
-    states_batch = torch.randn(batch_size, seq_len, 117)
-    stage_indices_batch = torch.tensor([
-        [0, 0, 1, 1, 2, 2],  # Game 1
-        [0, 1, 1, 2, 2, 3],  # Game 2
-        [0, 0, 0, 1, 1, 2],  # Game 3
-        [0, 1, 2, 2, 3, 3],  # Game 4
-    ])
-    values_batch = network(states_batch, stage_indices_batch)
-    print(f"Input shape: {states_batch.shape}")
-    print(f"Output values shape: {values_batch.shape}")
-    print(f"Values: {values_batch.squeeze().tolist()}")
-
-    # Example 4: Without stage indices (assumes same stage)
-    print("\n" + "-" * 80)
-    print("Example 4: Without Stage Indices")
-    print("-" * 80)
-    states_no_stage = torch.randn(2, 4, 117)
-    values_no_stage = network(states_no_stage)
-    print(f"Input shape: {states_no_stage.shape}")
-    print(f"Stage indices: None (no stage embeddings added)")
-    print(f"Output values: {values_no_stage.squeeze().tolist()}")
-
-    # Example 5: Inference with get_value()
-    print("\n" + "-" * 80)
-    print("Example 5: Inference with get_value() method")
-    print("-" * 80)
-    single_state = torch.randn(1, 5, 117)
-    single_stage = torch.tensor([[0, 0, 1, 1, 2]])
-    value_inference = network.get_value(single_state, single_stage)
-    print(f"Input shape: {single_state.shape}")
-    print(f"Output (scalar): {value_inference:.4f}")
+    
+    # Set to eval mode to disable dropout!
+    network.eval()
+    
+    # Original
+    h1 = hole_cards[0:1, 0:1, :, :] # [1, 1, 3, 2]
+    b1 = board_cards[0:1, 0:1, :, :]
+    s1 = scalars[0:1, 0:1, :]
+    st1 = stage_indices[0:1, 0:1]
+    
+    out1 = network(h1, b1, s1, st1)
+    
+    # Permuted Hole Cards (Swap card 0 and 1)
+    h2 = h1.clone()
+    h2[0, 0, 0, :] = h1[0, 0, 1, :]
+    h2[0, 0, 1, :] = h1[0, 0, 0, :]
+    
+    out2 = network(h2, b1, s1, st1)
+    
+    diff = (out1 - out2).abs().max().item()
+    print(f"Max difference after swapping hole cards: {diff:.8f}")
+    if diff < 1e-6:
+        print("SUCCESS: Permutation Invariant!")
+    else:
+        print("FAILURE: Output changed!")
 
     
