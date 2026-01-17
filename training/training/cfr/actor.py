@@ -124,6 +124,8 @@ class Actor:
                     stack.append((new_game, False))
                     children_dict[current_key] = (None, key)
 
+        print(key)
+
                     
     def regret_matching(self, game_state, possible_moves):
         """ 
