@@ -10,11 +10,6 @@ from vector_state import gen_root, is_terminal, make_move, get_valid_moves, upda
 from config import NUM_MOVES
 from config import Moves
 
-@dataclass
-class NodeRec:
-    probs : torch.Tensor
-    children : List
-
 class Actor:
     def __init__(self, network):
         self.network = network
