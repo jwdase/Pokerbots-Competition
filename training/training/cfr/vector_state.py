@@ -130,17 +130,12 @@ class TensorIndex(IntEnum):
     HISTORY_LEN_START = 45
     HISTORY_LEN_END = 46
 
-    # Pointers
-    POINTERS_START = 46
-    POINTERS_END = POINTERS_START + len(MOVES)
-
     # Total Length
-    LENGTH = 60
+    LENGTH = 46
 
 
 class Street(IntEnum):
     """Represents Progression State"""
-
     PREFLOP = 0
     FLOP = 1
     POSTFLOP = 2
@@ -187,6 +182,13 @@ def gen_root(dealer, key):
 
     return tensor
 
+def get_key(state):
+    """Returns the key of the state"""
+    return int(state[TensorIndex.KEY_START].item())
+
+def update_key(state, value):
+    """Places new key"""
+    state[TensorIndex.KEY_START] = value
 
 def get_dealer(state):
     """Returns dealer: 1 or 2"""
@@ -569,7 +571,9 @@ def state_to_string(state):
     x += f"Dealer: {get_dealer(state)}\n"
     x += f"Pot: {get_pot(state)}\n"
     x += f"Stack P1: {get_stack(state, 1)}\n"
-    x += f"Stack P2: {get_stack(state, 2)}"
+    x += f"Stack P2: {get_stack(state, 2)}\n"
+    x += f"Key: {get_key(state)}\n"
+    x += "-------------------"
     return x
 
 
