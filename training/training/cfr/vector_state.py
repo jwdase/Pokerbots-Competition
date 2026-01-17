@@ -40,12 +40,14 @@ from config import (
     IDX_TO_MOVES,
     RAISE_AMOUNT,
     EMPTY_CARD,
-    MOVES
+    MOVES,
 )
 from ranking import compare_holdem_hands_int
 
+
 class Moves(IntEnum):
     """Covers moves indexing"""
+
     NONE = 0
 
     # Active Moves
@@ -57,15 +59,16 @@ class Moves(IntEnum):
     REVEAL_1 = 6
     REVEAL_2 = 7
 
-P1_ONEHOT = torch.tensor([1,0], dtype=torch.long)
-P2_ONEHOT = torch.tensor([0,1], dtype=torch.long)
+
+P1_ONEHOT = torch.tensor([1, 0], dtype=torch.long)
+P2_ONEHOT = torch.tensor([0, 1], dtype=torch.long)
 P1_D_WEALTH = torch.tensor([1, 2, 399, 398, 0], dtype=torch.long)
 P2_D_WEALTH = torch.tensor([2, 1, 398, 399, 0], dtype=torch.long)
 
 
-
 class TensorIndex(IntEnum):
     """Covers indexing for tensors"""
+
     # Key index int (0 --> inf)
     KEY_START = 0
     KEY_END = 1
@@ -116,7 +119,9 @@ class TensorIndex(IntEnum):
     POT_SIZE_START = 24
     POT_SIZE_END = 29
 
-    P1_PIP, P2_PIP, P1_STACK, P2_STACK, _ = tuple(i for i in range(POT_SIZE_START, POT_SIZE_END))
+    P1_PIP, P2_PIP, P1_STACK, P2_STACK, _ = tuple(
+        i for i in range(POT_SIZE_START, POT_SIZE_END)
+    )
 
     # History  (0 --> 8); size 16
     HISTORY_START = 29
@@ -135,11 +140,13 @@ class TensorIndex(IntEnum):
 
 class Street(IntEnum):
     """Represents Progression State"""
+
     PREFLOP = 0
     FLOP = 1
     POSTFLOP = 2
     TURN = 3
     RIVER = 4
+
 
 def gen_root(dealer, key):
     """Generate the root node"""
@@ -158,10 +165,14 @@ def gen_root(dealer, key):
     tensor[TensorIndex.PLAYER_TWO_DISCARD_START] = EMPTY_CARD
 
     # Dealer state, 1 : [1, 0]; 2 : [0, 1]
-    tensor[TensorIndex.DEALER_START : TensorIndex.DEALER_END] = P1_ONEHOT if dealer == 1 else P2_ONEHOT
+    tensor[TensorIndex.DEALER_START : TensorIndex.DEALER_END] = (
+        P1_ONEHOT if dealer == 1 else P2_ONEHOT
+    )
 
     # Player state, 1 : [1, 0]; 2 : [0, 1]
-    tensor[TensorIndex.CURRENT_PLAYER_START : TensorIndex.CURRENT_PLAYER_END] = P1_ONEHOT if dealer == 1 else P2_ONEHOT
+    tensor[TensorIndex.CURRENT_PLAYER_START : TensorIndex.CURRENT_PLAYER_END] = (
+        P1_ONEHOT if dealer == 1 else P2_ONEHOT
+    )
 
     # Set Street length to 0
     tensor[TensorIndex.STREET_START] = Street.PREFLOP
@@ -170,7 +181,9 @@ def gen_root(dealer, key):
     tensor[TensorIndex.STREET_PREFLOP] = 1
 
     # Tracks wealth contribution [1, 2, 399, 398] for dealer = 1
-    tensor[TensorIndex.POT_SIZE_START : TensorIndex.POT_SIZE_END] = P1_D_WEALTH if dealer == 1 else P2_D_WEALTH
+    tensor[TensorIndex.POT_SIZE_START : TensorIndex.POT_SIZE_END] = (
+        P1_D_WEALTH if dealer == 1 else P2_D_WEALTH
+    )
 
     return tensor
 
@@ -201,6 +214,7 @@ def get_pip(state, player):
     """Get pip for a player"""
     return state[TensorIndex.P1_PIP] if player == 1 else state[TensorIndex.P2_PIP]
 
+
 def get_stack(state, player):
     """Get stack for a player"""
     return state[TensorIndex.P1_STACK] if player == 1 else state[TensorIndex.P2_STACK]
@@ -210,33 +224,41 @@ def get_history(state):
     n = int(state[TensorIndex.HISTORY_LEN_START].item())
     return state[TensorIndex.HISTORY_START : TensorIndex.HISTORY_START + n]
 
+
 def get_history_str(state):
     """Extract history in terms of letters"""
     history = get_history(state).tolist()
     return tuple(IDX_TO_MOVES[hist] for hist in history)
 
+
 def get_p1_hole(state):
     """Get player 1 hole cards"""
-    cards = state[TensorIndex.PLAYER_ONE_CARDS_START:TensorIndex.PLAYER_ONE_CARDS_END]
+    cards = state[TensorIndex.PLAYER_ONE_CARDS_START : TensorIndex.PLAYER_ONE_CARDS_END]
     return cards[cards != EMPTY_CARD]
+
 
 def get_p2_hole(state):
     """Get player 2 hole cards"""
-    cards = state[TensorIndex.PLAYER_TWO_CARDS_START:TensorIndex.PLAYER_TWO_CARDS_END]
+    cards = state[TensorIndex.PLAYER_TWO_CARDS_START : TensorIndex.PLAYER_TWO_CARDS_END]
     return cards[cards != EMPTY_CARD]
-    
+
+
 def get_board(state):
     """Get unrevealed board cards"""
-    return state[TensorIndex.BOARD_CARDS_START:TensorIndex.BOARD_CARDS_END]
+    return state[TensorIndex.BOARD_CARDS_START : TensorIndex.BOARD_CARDS_END]
+
 
 def get_board_visible(state):
     """Get visible board cards based on number revealed"""
     num_revealed = int(state[TensorIndex.NUMBER_REVEALED_BOARD_CARDS_START].item())
-    return state[TensorIndex.BOARD_CARDS_START: TensorIndex.BOARD_CARDS_START + num_revealed]
+    return state[
+        TensorIndex.BOARD_CARDS_START : TensorIndex.BOARD_CARDS_START + num_revealed
+    ]
+
 
 def winner_showdown(state):
     """Returns winner: 1, 2, or 0 for tie."""
-    # This would need to reconstruct the GameState temporarily 
+    # This would need to reconstruct the GameState temporarily
     # Or implement ranking logic for vectors
     # For now, placeholder
 
@@ -276,10 +298,16 @@ def betting_round_complete(state):
     street = get_street(state)
     dealer = get_dealer(state)
 
-    if street == Street.PREFLOP and len(history) == 2 and history[0] == Moves.CALL and history[1] == Moves.CHECK:
+    if (
+        street == Street.PREFLOP
+        and len(history) == 2
+        and history[0] == Moves.CALL
+        and history[1] == Moves.CHECK
+    ):
         return True
 
     return False
+
 
 def is_terminal(state):
     """Checks whether a state is terminal, returns True, pot, winner"""
@@ -394,7 +422,6 @@ def history_update(state, new_move):
     n = int(state[TensorIndex.HISTORY_LEN_START].item())
     cap = TensorIndex.HISTORY_END - TensorIndex.HISTORY_START
 
-
     # Option 1: Append to end of history
     if n < cap:
         state[TensorIndex.HISTORY_START + n] = int(new_move)
@@ -402,17 +429,21 @@ def history_update(state, new_move):
 
     # Option 2: Right left and add new move, no lengthening of history
     else:
-        state[TensorIndex.HISTORY_START : TensorIndex.HISTORY_END - 1] = state[TensorIndex.HISTORY_START + 1: TensorIndex.HISTORY_END].clone()
+        state[TensorIndex.HISTORY_START : TensorIndex.HISTORY_END - 1] = state[
+            TensorIndex.HISTORY_START + 1 : TensorIndex.HISTORY_END
+        ].clone()
         state[TensorIndex.HISTORY_END - 1] = new_move
+
 
 def make_move_interactive(state, enc):
     return make_move(state, MOVES_TO_IDX[enc])
+
 
 def make_move(state, move):
     """
     Code to make a new move, returns a new state vector
 
-    Args: State Vector; move 
+    Args: State Vector; move
     Returns: New state vector
 
     Creates a new_state with move applied and updates internal
@@ -455,7 +486,7 @@ def make_move(state, move):
     # Betting before FLOP
     if street == Street.PREFLOP:
         # If betting complete reveal next card in new state
-        if betting_round_complete(new_state):            
+        if betting_round_complete(new_state):
             # Update street
             new_state[TensorIndex.STREET_START] = Street.FLOP
 
@@ -472,7 +503,7 @@ def make_move(state, move):
             ] = (P1_ONEHOT if new_player == 1 else P2_ONEHOT)
 
             return new_state
-        
+
         # Reveal card of specific player
         return new_state
 
@@ -482,8 +513,8 @@ def make_move(state, move):
 
         # If 4 cards revealed then step to Street.POSTFLOP
         if (
-            new_state[TensorIndex.PLAYER_ONE_DISCARD_START] != EMPTY_CARD and
-            new_state[TensorIndex.PLAYER_TWO_DISCARD_START] != EMPTY_CARD
+            new_state[TensorIndex.PLAYER_ONE_DISCARD_START] != EMPTY_CARD
+            and new_state[TensorIndex.PLAYER_TWO_DISCARD_START] != EMPTY_CARD
         ):  # 4 cards revealed
             new_state[TensorIndex.STREET_START] = Street.POSTFLOP
 
@@ -550,7 +581,7 @@ if __name__ == "__main__":
     print("\nValid moves:", get_valid_moves(x1))
     x2 = make_move_interactive(x1, "CALL")
     print(state_to_string(x2))
-    
+
     print("\nValid moves:", get_valid_moves(x2))
     x3 = make_move_interactive(x2, "CHECK")
     print(state_to_string(x3))
