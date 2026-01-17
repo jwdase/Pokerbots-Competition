@@ -1,6 +1,8 @@
 import random
 from dataclasses import dataclass
 from typing import List, Tuple
+from collections.abc import Iterable
+
 
 import torch
 
@@ -20,118 +22,208 @@ class Actor:
         self.network = network
 
     def run_batch_data_gen(self, iterations, batch_size=5_000, debug=False):
+        """
+
+        Main loop for data generation. Main idea is that we use a DFS to explore
+        the states we need to query. Once these are explored, we then do a forward pass
+        on them. After that forward pass, we use the policy to begin to fill in regrets
+        inside of calc regrets
+
+        Key: Contains a key for each state
+        Value : Dict[Key : Value] indexed by key and you get value of node
+        Children : Dict[Key : Tensor] tells which children you have
+        Traverser : Last know traverser for a node
+        Stack : Nodes to continue traversin
+        Roots : Keys for nodes that begin game state
+        Policy : Dict[Key : Policy]
+
+        """
 
         # Defaults for generation
-        key, value, children_dict, traverser, stack, roots, debug = None, None, None, None, None, False
+        key, value, children_dict, traverser, stack, roots, debug = None, None, None, None, None, None, False
+        policy = None
+
+        # Setup the loop
+        i = 0
+        frontier = {}
 
         while i < iterations:
             # Generate Data
             if len(frontier) < batch_size:
-                frontier, key, value, children_dict, traverser, stack, debug = self.collect_frontier_batch(
+                frontier, key, value, children_dict, traverser, stack, roots, debug = self.collect_frontier_batch(
                     batch_size=batch_size, key=key, value=value, frontier=frontier, children_dict=children_dict, traverser=traverser, stack=stack, debug=debug
                 )
+            print(f'Complete 1: {i}')
 
             # Forward Pass on Policy
-            policy_dict = run_inference(frontier)
+            policy = self.run_inference(frontier, policy)
+            print(f'Complete 2: {i}')
 
             # Need to compute regrets over DFS graph
-            value, children_dict, policy_dict, key, roots = calc_regrets(
-                value, children_dict, policy_dict, key, roots
+            value, children_dict, policy, key, roots = self.calc_regrets(
+                value=value, frontier=frontier, children_dict=children_dict, policy_dict=policy, key=key, roots=roots
             )
+            print(f'Complete 3: {i}')
+
             i+=1
 
-    def run_inference(self, frontier):
+    def run_inference(self, frontier, policy=None):
         """Runs the forward pass on data"""
-        raise NotImplementedError
 
-    def calc_regrets(self, value, children_dict, policy_dict, key, roots):
-        """ Uses a DFS to fill the regret values """
-        # Denotes values that we need to figure out in the future 
-        frontier = []
+        policy = {} if policy is None else policy
+
+        for key, sample in frontier.items():
+            # Get total moves
+            moves = get_valid_moves(sample)
+            pi = torch.zeros(NUM_MOVES)
+
+            for move in moves:
+                pi[move] = random.random()
+
+            policy[key] = (pi / pi.sum())
+
+        return policy
+
+
+    def dfs_preorder(self, graph, root, value, policy):
+        order = []
+        stack = [root]
+
+        while stack:
+            node = stack.pop()
+            # Neglect all with pre-assigned values
+            if node in value or node not in policy:
+                continue
+            order.append(node)
+            # Reverse so left-most child is visited first
+            children = graph.get(node, [])
+            if isinstance(children, int):
+                children = [children]
+            for child in reversed(children):
+                if not child or child == node:
+                    continue
+                stack.append(child)
+
+        return order
+
+    def apply_policy(self, policy):
+        return random.choices(list(range(NUM_MOVES)), weights=policy)[0]
+
+    def calc_regrets(self, value, frontier, children_dict, policy_dict, key, roots):
+        """
+        Once a forward pass has been completed, we use this code to update regrets
+        in our network and further sample. Reference run_batch_data_gen to get an
+        idea about what the variables are
+
+        If a node has no children, it is a Decision Node, and we use the policy calculated
+        from the forward pass to sample a move (Call it Node Future-1). Then we go through all 
+        potential moves we can take from (Future-1) add them to our frontier for next frontier pass
+
+        If a node has children, we check if it's children are complete, if complete we merge the node, 
+        otherwise we do not and continue to wait untill that node is complete
+        """
+
+        # Denotes Completed roots
+        completed = []
 
         # DFS does value update
         for root in roots:
-            sub_stack = [root, False]
+            # Perform a DFS to merge values
+            for node_key in self.dfs_preorder(children_dict, root, value, policy_dict):
+                # Get constants for our node
+                children = children_dict.get(node_key, None)
 
-            while len(sub_stack) > 0:
-                current_key, done = sub_stack.pop()
-                children = children_dict.get(current_key, None)
-
-                # If done, perform regret calculation
-                if done:
-                    node_val = 0
-                    values = torch.zeros(NUM_MOVES)
-
-                    # Updates regrets
-                    for i_action, prob, child_key in zip(ALL_MOVES, *children_dict[current_key]):
-                        if child_key == 0:
-                            continue
-
-                        # Otherwise assign values for children
-                        node_val += (prob * value[child_key])
-                        values[i_action] = value[child_key]
-
-                    self.advantage_memory.append(
-                        (current_node, torch.clamp(values - node_val, min=0.))
-                    )
-
-                    # Store this node's value for parent
-                    value[current_key] = node_val
-
-                # Get children: None denotes it is a trainer Node
-                elif children == None:
-                    # Make a move and increment key
+                current_node = frontier[node_key]
+                
+                # If no children, then apply pi and perform sampling from there
+                if children is None:
                     key += 1
-                    new_game_sample_all = make_move(current_node, i_action, key)
-                    children_dict[current_key] = key
-                    frontier.append(new_game_sample_all)
 
-                    # Save key for reference, need to generate all states we can walk into
-                    new_game_sample_key = key
+                    # Sample our action, and make move
+                    i_action = self.apply_policy(policy_dict[node_key])
+                    sample_from_all = make_move(current_node, i_action, key)
+                    children_dict[node_key] = [key]
+                    frontier[key] = sample_from_all
+
+                    # Generate all samples from next node
+                    new_game_key = key
                     key_ref = [0] * NUM_MOVES
 
-                    for i_action in get_valid_moves(new_game_sample_all):
+                    for i_action in get_valid_moves(sample_from_all):
                         key += 1
 
                         # Places new game in move query and saves keys
-                        new_game = make_move(new_game_sample_all, i_action, key)
-                        frontier.append(new_game)
+                        new_game = make_move(sample_from_all, i_action, key)
+                        frontier[key] = new_game
                         key_ref[i_action] = key
 
-                    children_dict[new_game_sample_key] =  key_ref
+                    children_dict[new_game_key] = key_ref
 
-                # Singular child means propogate value of child
-                elif isinstance(children, int):
-                    if children in value:
-                        value[current_key] = value[children]
-                    else:
-                        sub_stack.append((children, False))
-
-                # Multiple children, check all of them
+                # If children, then check if all has values, if true perform regret
                 else:
-                    # Loop over and apply stack consolidation
-                    done = True
+                    children_done = True
+
                     for child in children:
-                        # If child in value ignore
-                        if child in value:
+                        if child == 0:
                             continue
+                        if child not in value:
+                            children_done = False
+                            break
+                    
+                    # Perform regret calculation
+                    if children_done:
+                        node_val = 0
+                        values = torch.zeros(NUM_MOVES)
 
-                        # If child no value traverse that one
-                        sub_stack.append((child, False))
-                        done = False
+                        # Updates regrets
+                        for i_action, prob, child_key in zip(
+                            ALL_MOVES, policy_dict[node_key], children_dict[node_key]
+                        ):
+                            if child_key == 0:
+                                continue
 
-                    # If done can revisit for value consolidation
-                    if done:
-                        sub_stack.append((current_key, True))
+                            # Otherwise assign values for children
+                            node_val += (prob * value[child_key])
+                            values[i_action] = value[child_key]
+
+                        self.advantage_memory.append(
+                            (current_node, torch.clamp(values - node_val, min=0.))
+                        )
+
+                        # Store this node's value for parent
+                        value[node_key] = node_val
+                        if node_key == root:
+                            completed.append(root)
+
+        # Remove completed roots
+        for root in completed:
+            roots.remove(root)
 
         return value, children_dict, policy_dict, key, roots
 
     def collect_frontier_batch(self, batch_size=5_000, frontier=None, key=None, value=None, children_dict=None, traverser=None, stack=None, roots=None, debug=False):
-        """DFS to find the frontier of all states for forward pass"""
+        """
+
+        This code uses a DFS to collect the frontier to run a forward pass on
+        and then calculate the regret of in calc_regrets. Look at run_batch_data_gen
+        to get information about what all the attributes are and do
+
+        It begins by generating a random node, it then checks if that node is terminal,
+        if terminal it adds it to the value dict. If not it adds our node to the forward
+        pass queue (frontier).
+
+        If our node is a traversor node - it has the same current player as a traverser,
+        then it samples all the available actions from that node. It generates those states,
+        assignes a key and creates a reference from our node to it's children. 
+
+        If our node is NOT a traversor node - it does nothing and doesn't look at it's 
+        next path. 
+
+        """
 
         # Stack and values for forward pass
         stack = [] if stack is None else stack
-        frontier = [] if frontier is None else frontier
+        frontier = {} if frontier is None else frontier
         roots = [] if roots is None else roots
 
         # Saved values being calculated
@@ -139,7 +231,7 @@ class Actor:
         children_dict : Dict[int, Key] = {} if children_dict is None else children_dict
 
         # Defaults for BFS traversal
-        key = -1 if key is None else key
+        key = 0 if key is None else key
         traverser = traverser
 
         # Fill a batch by traversing the frontier
@@ -161,17 +253,18 @@ class Actor:
             current_player = get_current_player(current_node)
             current_key = get_key(current_node)
 
-            # Option 1: terminal nodes and place value in values
+            # If terminal node, then save value
             is_terminal_bool, reward, recipient = is_terminal(current_node)
 
             if is_terminal_bool is True:
                 value[current_key] = reward if recipient == traverser else -reward
                 continue 
             
-            # Option 2: Explore all nodes if traversal node
-            elif current_player == traverser:
-                # Say state is done
-                frontier.append(current_node)
+            # If non-terminal add to queue for forward pass
+            frontier[current_key] = current_node
+            
+            # If traverser node, then sample all actions
+            if current_player == traverser:                
 
                 # Add children to exploration
                 key_ref = [0] * NUM_MOVES
@@ -185,10 +278,6 @@ class Actor:
                     key_ref[i_action] = key
 
                 children_dict[current_key] = key_ref
-
-            # Option 3: Need policy to random sample
-            else:
-                frontier.append(current_node)
 
         return frontier, key, value, children_dict, traverser, stack, roots, debug
 
@@ -321,7 +410,6 @@ if __name__ == "__main__":
 
     
     # actor1.traverse_dfs(False)
-    result = actor1.collect_frontier_batch(debug=False)
-    print(len(result[0]))
+    result = actor1.run_batch_data_gen(10, batch_size=200, debug=False)
 
     print('Done with with debug')
