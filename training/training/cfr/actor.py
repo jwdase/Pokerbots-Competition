@@ -1,11 +1,19 @@
 import random
+from dataclasses import dataclass
+from typing import List, Tuple
+
 import torch
 
-from network import ValueNetwork
+# from network import ValueNetwork
 from vector_state import gen_root, is_terminal, make_move, get_valid_moves, update_key, get_current_player, get_key, state_to_string
 
 from config import NUM_MOVES
 from config import Moves
+
+@dataclass
+class NodeRec:
+    probs : torch.Tensor
+    children : List
 
 class Actor:
     def __init__(self, network):
@@ -20,21 +28,21 @@ class Actor:
         """Same code as traverse just dfs"""
 
         # Create an initial state, fill queue
-        key = 0
+        key = 1
         traverser = random.randint(1, 2)
         state = gen_root(traverser, key)
 
         stack = [(state, False)]
 
-        value = {}              # Stores Node Value, indexed by key
-        probs = {}              # Stores Probability for each node, indexed by key
-        children_dict = {}      # Stores tensor of child index
+        # Reference Values
+        value : Dict[int, float] = {}
+        children_dict : Dict[int, Tuple[Policy, Key]] = {}
 
         while stack:
             # Remove last element from queue
             current_node, done = stack.pop()
 
-            # Get values for while loop pass
+            # Get values for pass
             current_player = get_current_player(current_node)
             current_key = get_key(current_node)
 
@@ -60,8 +68,7 @@ class Actor:
                     # i_action : index of actions
                     # child_key : child referenced from action
                     # prob : prob of that child key
-
-                    for i_action, (child_key, prob) in enumerate(zip(children_dict[current_key].tolist(), probs[current_key])):
+                    for i_action, (prob, child_key) in enumerate(zip(children_dict[current_key][0], children_dict[current_key][1])):
                         # If no pointer then this was not a path explored
                         if child_key == 0:
                             continue
@@ -77,73 +84,50 @@ class Actor:
                     # Store this node's value for parent
                     value[current_key] = node_val
 
-                # For non-traverser, just propagate child value
+                # For Non-Traverser backprop values
                 else:
-                    # Should have exactly one child tracked
-                    children_vec = children_dict[current_key]
-
-                    child_key = children_vec[children_vec != 0].tolist()
-                    assert len(child_key) == 1, f"There should only be one child, but got {child_key}"
-
-                    value[current_key] = value[child_key[0]]
+                    # Passes Child Value Up
+                    _, child_key = children_dict[current_key]
+                    value[current_key] = value[child_key]
 
             # Option 3: Explore the neighbors of the node
             else:
                 stack.append((current_node, True))
 
+                # New key, and sample policy
+                key += 1
+                pi = self.regret_matching(current_node, get_valid_moves(current_node))
+
                 # If traversing player == current, sample all actions
                 if current_player == traverser:
-                    pi = self.regret_matching(current_node, get_valid_moves(current_node))
-                    probs[current_key] = pi
-
-                    # Setup for marking new states keys
-                    new_key = current_key + 1
-
-                    # Keys to save
-                    children_dict[current_key] = torch.zeros(NUM_MOVES, dtype=torch.long)
+                    
+                    # Setup key reference
+                    key_ref = [0] * NUM_MOVES
 
                     # Sample All Actions
                     for i_action, prob in enumerate(pi):
+
                         # Ignore the non-valid moves
                         if prob == 0:
                             continue
-
-                        new_game = make_move(current_node, i_action)
-                        update_key(new_game, new_key)
-
-                        # Add child to stack
-                        stack.append((new_game, False))
-
-                        # Add child key to current key
-                        children_dict[current_key][i_action] = new_key
-
-                        # Increment new key
-                        new_key += 1
                         
+                        # Make new Game, add to stack, update reference
+                        new_game = make_move(current_node, i_action, key)
+                        stack.append((new_game, False))
+                        key_ref[i_action] = key
+                        key += 1
+
+                    children_dict[current_key] = (pi, key_ref)
                 
                 # If non traversing player just use one action sampled
                 else:
-                    pi = self.regret_matching(current_node, get_valid_moves(current_node))
+                    # Get action index
                     i_action = self.sample_action(pi)
 
-                    # Array of zeros with one at index of i_action
-                    # Save this in probability array
-                    probs[current_key] = torch.zeros(NUM_MOVES)
-                    probs[current_key][i_action] = 1.0
-
-                    # Sample action
-                    new_key = current_key + 1
-                    
-                    # Make a new Game
-                    new_game = make_move(current_node, i_action)
-                    update_key(new_game, new_key)
-
-                    # Add child to stack
+                    # Make a new Game, add to stack, update children
+                    new_game = make_move(current_node, i_action, key)
                     stack.append((new_game, False))
-
-                    # Update children
-                    children_dict[current_key] = torch.zeros(NUM_MOVES, dtype=torch.long)
-                    children_dict[current_key][i_action] = new_key
+                    children_dict[current_key] = (None, key)
 
                     
     def regret_matching(self, game_state, possible_moves):
@@ -168,9 +152,9 @@ class Actor:
 
 
 if __name__ == "__main__":
-    actor1 = Actor(ValueNetwork())
+    actor1 = Actor(None)
 
     
-    actor1.traverse_dfs(True)
+    actor1.traverse_dfs(False)
 
     print('Done with with debug')
