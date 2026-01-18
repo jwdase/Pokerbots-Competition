@@ -12,7 +12,6 @@ from vector_state import (
     is_terminal,
     make_move,
     get_valid_moves,
-    update_key,
     get_current_player,
     get_key,
     state_to_string,
@@ -51,22 +50,29 @@ class Actor:
 
         # Setup the loop
         i = 0
-        traverser = None
 
         while i < iterations:
-            # Collect Data
-            if len(frontier) < batch_size:
-                self.collect_batch(frontier, nodes, stack, key, batch_size)
+            # Collect Data: Get new nodes to compute forward pass
+            frontier, key = self.collect_batch(nodes, stack, key, batch_size)
 
-            # Perform Forward Pass
-            policy_dict = self.run_inference(nodes, frontier)
+            # Perform Forward Pass: Get policy for each node
+            self.run_inference(nodes, frontier)
 
-            # Update values
-            self.propagate_values(nodes, key, stack)
+            # Update values: Propogate values up the tree and selects actions for collect_batch to find
+            key = self.propagate_values(nodes, key, stack)
             i += 1
 
+            print(f"Total nodes: {len(nodes)}")
+
+        return nodes
+
     def run_inference(self, nodes, frontier):
-        """Runs the forward pass on data"""
+        """
+        Runs the forward pass on data which is batched.
+
+        TODO: Implement the forward pass code for the batched data
+        
+        """
 
         for node_key in frontier:
             current_node = nodes[node_key]
@@ -76,14 +82,31 @@ class Actor:
             
         return None
 
-    def apply_policy(self, key):
-        return random.choice(nodes[key].children)[0]
+    def apply_policy(self, node):
+        """
+        Assigns a policy to each node in the frontier.
+
+        TODO: Implement a function that takes in a node and returns a policy
+        """
+        moves = get_valid_moves(node.state)
+        probs = node.policy
+
+        return random.choices(moves, weights=probs, k=1)[0]
 
     def propagate_values(self, nodes, key, stack):
-        """Fills in values for which policy is complete on"""
+        """
+        For nodes that either have no children because we needed the policy, or 
+        have children that are all complete, we use the policy assigned in the forward
+        pass to either sample an action and step forwards, or use the policy to calculate
+        regret which is saved in "self.advantage_memory"
+        """
 
         # Get parents, and assign all that have 0 children as ready
-        ready = [(node_key, node) for node_key, node in nodes.items() if node.pending == 0]
+        ready = [
+            (node_key, node)
+            for node_key, node in nodes.items()
+            if node.pending == 0 or (node.children is None and node.policy is not None)
+        ]
 
         while ready:
             node_key, node = ready.pop()
@@ -92,12 +115,14 @@ class Actor:
             if node.policy is None: continue
 
             # If not traversor, sample action, then step forwards
-            if get_current_player(node.state) != node.traverser:
+            current_player = get_current_player(node.state)
+
+            if current_player != node.traverser:
                 key += 1
 
                 # Sample out action, and make move
-                i_action = self.apply_policy(node.policy)
-                next_node = Game_Node(
+                i_action = self.apply_policy(node)
+                nodes[key] = Game_Node(
                     state=make_move(node.state, i_action, key),
                     parent=node_key,
                     traverser=node.traverser
@@ -105,6 +130,7 @@ class Actor:
                 
                 # Save as children and add to stack
                 node.children = [(i_action, key)]
+                node.pending = 1
                 stack.append(key)
 
             # If traversor, solve for regret
@@ -127,10 +153,14 @@ class Actor:
 
         return key
 
-    def collect_batch(self, frontier, nodes, stack, key, batch_size, debug=False):
+    def collect_batch(self, nodes, stack, key, batch_size, debug=False):
         """
-        Code to collect new nodes
+        We take in a the a stack which is a list of all the keys for the nodes
+        that we need to traverse next. We then continue filling that stack untill
+        we have achieved the batch size. Once we have achieved the batch size, we
+        return the frontier and the new starting key.
         """
+        frontier = [] # List of keys to compute forward pass
 
         # Fill a batch by traversing the frontier
         while len(frontier) < batch_size:
@@ -145,6 +175,7 @@ class Actor:
             else:
                 current_key = stack.pop()
                 current_node = nodes[current_key]
+                traverser = current_node.traverser
 
             if debug:
                 print(state_to_string(current_node.state))
@@ -154,6 +185,7 @@ class Actor:
 
             # If terminal node, then save value
             is_terminal_bool, reward, recipient = is_terminal(current_node.state)
+
             if is_terminal_bool is True:
                 current_node.value = reward if recipient == traverser else -reward
                 
@@ -163,9 +195,6 @@ class Actor:
                     parent_node.pending -= 1
                 continue
 
-            # If non-terminal add to queue for forward pass
-            frontier.append(current_key)
-
             # If traverser node, then sample all actions
             if current_player == traverser:
 
@@ -173,11 +202,12 @@ class Actor:
                 for i_action in get_valid_moves(current_node.state):
                     key += 1
 
-                    # Place new game in stack queue
+                    # Place new game in stack queue, their pendings will be 1 b/c only
+                    # one child for non-traverser nodes
                     nodes[key] = Game_Node(
                         state=make_move(current_node.state, i_action, key),
                         parent=current_key,
-                        traverser=traverser
+                        traverser=traverser,
                     )
 
                     # Next key
@@ -186,8 +216,11 @@ class Actor:
 
                 nodes[current_key].children = children
                 nodes[current_key].pending = len(children)
+
+            # Regardless, add frontier to the forward pass queue
+            frontier.append(current_key)
         
-        return
+        return frontier, key
 
 
     def traverse_dfs(self, debug):
@@ -320,6 +353,6 @@ if __name__ == "__main__":
     actor1 = Actor(None)
 
     # actor1.traverse_dfs(False)
-    result = actor1.run_batch_data_gen(500, batch_size=100, debug=False)
+    result = actor1.run_batch_data_gen(100, batch_size=4, debug=False)
 
     print("Done with with debug")
