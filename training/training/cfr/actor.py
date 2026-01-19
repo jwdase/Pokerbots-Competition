@@ -123,7 +123,6 @@ class Actor:
             current_player = get_current_player(node.state)
 
             if current_player != node.traverser:
-                key += 1
 
                 # Option 1: Child has been asigned a value
                 if node.children is not None:
@@ -133,7 +132,7 @@ class Actor:
                     node.pending = 0
                     continue
 
-
+                key += 1
                 # Option 2: Sample out action, and make move
                 i_action = self.apply_policy(node)
                 nodes[key] = Game_Node(
@@ -158,7 +157,7 @@ class Actor:
                     values[i_action] = nodes[child_key].value
 
                 self.advantage_memory.append(
-                    (node, torch.clamp(values - node_val, min=0.0))
+                    (node.state, torch.clamp(values - node_val, min=0.0))
                 )
 
                 # Store this node's value and notify parent
