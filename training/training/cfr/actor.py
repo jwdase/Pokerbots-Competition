@@ -28,6 +28,7 @@ from vector_state import (
 
 from config import NUM_MOVES, ALL_MOVES
 from config import Moves
+from config import TensorIndex
 
 @dataclass
 class Game_Node:
@@ -41,16 +42,19 @@ class Game_Node:
 
 
 class Actor:
-    def __init__(self, network):
+    def __init__(self, network, data_draw=1_000_000):
         self.network = network
         self.advantage_memory = []  # Filled with (game-vec, action, reward)
         self.open_keys = [] # TODO; Implement a way of dynamically saving keys
+        self.data_draw = data_draw
+        self.memory = torch.zeros((data_draw, TensorIndex.LENGTH + NUM_MOVES))
+
 
     def update_network(self, network):
         """Takes in a new network and updates current"""
         self.network = network
 
-    def run_batch_data_gen(self, iterations, batch_size=5_000, max_dict_size=100_000, debug=False):
+    def run_batch_data_gen(self, iterations, batch_size=5_000, error=20_000, debug=False):
         """ Main loop for data generation """
 
         nodes = {}          # Nodes put into dict lookup
@@ -61,9 +65,9 @@ class Actor:
         # Setup the loop
         i = 0
 
-        while i < iterations:
+        while key < self.data_draw - error:
             # Collect Data: Get new nodes to compute forward pass
-            frontier, key = self.collect_batch(nodes, stack, key, batch_size, max_dict_size)
+            frontier, key = self.collect_batch(nodes, stack, key, batch_size)
 
             # Perform Forward Pass: Get policy for each node
             self.run_inference(nodes, frontier)
@@ -73,7 +77,7 @@ class Actor:
             i += 1
 
             if i % 10 == 0:
-                print(f"Iteration {i} has {len(nodes)} nodes")
+                print(f"Iteration {i} has {len(nodes)} nodes, current key value is {key}")
 
         return nodes
 
@@ -104,7 +108,7 @@ class Actor:
 
         return random.choices(moves, weights=probs, k=1)[0]
 
-    def collect_batch(self, nodes, stack, key, batch_size, max_dict_size, debug=False):
+    def collect_batch(self, nodes, stack, key, batch_size, debug=False):
         """
         We take in a the a stack which is a list of all the keys for the nodes
         that we need to traverse next. We then continue filling that stack untill
@@ -117,16 +121,12 @@ class Actor:
         while len(frontier) < batch_size:
 
             # Spawn a new node for traversal, if under dict size limit
-            if len(stack) == 0 and len(nodes) <= max_dict_size:
+            if len(stack) == 0:
                 key += 1
                 traverser = random.randint(1, 2)
-                current_node = Game_Node(state=gen_root(traverser, key), traverser=traverser)
+                current_node = Game_Node(state=gen_root(traverser, key, parent_key=0), traverser=traverser)
                 nodes[key] = current_node
                 current_key = key
-
-            # Exit if over dict size limit
-            elif len(stack) == 0 and len(nodes) > max_dict_size:
-                return frontier, key
 
             # Get node from stack for traversal
             else:
@@ -162,7 +162,7 @@ class Actor:
                     # Place new game in stack queue, their pendings will be 1 b/c only
                     # one child for non-traverser nodes
                     nodes[key] = Game_Node(
-                        state=make_move(current_node.state, i_action, key),
+                        state=make_move(current_node.state, move=i_action, key=key, parent_key=current_key),
                         parent=current_key,
                         traverser=traverser,
                     )
@@ -215,11 +215,13 @@ class Actor:
                         if parent_node.pending == 0:
                             ready.append((node.parent, parent_node))
 
-                    # Remove child, because value has propogated to parent
+                    # Add State to memory, add then delete
+                    self.memory[child_key][:TensorIndex.LENGTH] = nodes[child_key].state
                     del nodes[child_key]
 
-                    # If root, remove future node
+                    # If root, add to array and remove
                     if node.parent is None:
+                        self.memory[node_key][:TensorIndex.LENGTH] = nodes[node_key].state
                         del nodes[node_key]
 
                     # Mark as processed so we don't process again
@@ -232,7 +234,7 @@ class Actor:
                 key += 1
                 i_action = self.apply_policy(node)
                 nodes[key] = Game_Node(
-                    state=make_move(node.state, i_action, key),
+                    state=make_move(node.state, move=i_action, key=key, parent_key=node_key),
                     parent=node_key,
                     traverser=node.traverser
                     )
@@ -252,11 +254,12 @@ class Actor:
                     node_val += prob * nodes[child_key].value
                     values[i_action] = nodes[child_key].value
 
+                    # Save child to tensor array, then delete
+                    self.memory[child_key][:TensorIndex.LENGTH] = nodes[child_key].state
                     del nodes[child_key]
-
-                self.advantage_memory.append(
-                    (node.state, torch.clamp(values - node_val, min=0.0))
-                )
+                
+                # Add to memory
+                self.memory[node_key] = torch.hstack([node.state, torch.clamp(values - node_val, min=0.0)])
 
                 # Assign value and mark as processed
                 node.value = node_val
