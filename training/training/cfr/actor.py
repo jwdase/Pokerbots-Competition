@@ -35,6 +35,7 @@ class Actor:
     def __init__(self, network):
         self.network = network
         self.advantage_memory = []  # Filled with (game-vec, action, reward)
+        self.open_keys = [] # TODO; Implement a way of dynamically saving keys
 
     def update_network(self, network):
         """Takes in a new network and updates current"""
@@ -58,11 +59,8 @@ class Actor:
             # Perform Forward Pass: Get policy for each node
             self.run_inference(nodes, frontier)
 
-            # print('total nodes before compression', len([node for node in nodes.values() if node.policy is not None]))
-
             # Update values: Propogate values up the tree and selects actions for collect_batch to find
             key = self.propagate_values(nodes, key, stack)
-            # print('total nodes after compression', len([node for node in nodes.values() if node.policy is not None]))
             i += 1
 
             if i % 10 == 0:
@@ -401,5 +399,6 @@ if __name__ == "__main__":
 
     # actor1.traverse_dfs(False)
     result = actor1.run_batch_data_gen(200, batch_size=500, debug=False)
+    print(f"Advantage Memory Length: {len(actor1.advantage_memory)}")
 
     print("Done with with debug")
