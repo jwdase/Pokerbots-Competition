@@ -46,6 +46,7 @@ class Actor:
         frontier = []       # List of keys to compute forward pass
         nodes = {}          # Nodes put into dict lookup
         stack = []          # List of keys to parse
+        completed = set()   # Tracks all the nodes that have has a value assigned to them
         key = 0
 
         # Setup the loop
@@ -59,7 +60,7 @@ class Actor:
             self.run_inference(nodes, frontier)
 
             # Update values: Propogate values up the tree and selects actions for collect_batch to find
-            key = self.propagate_values(nodes, key, stack)
+            key = self.propagate_values(nodes, key, stack, completed)
             i += 1
 
             print(f"Total nodes: {len(nodes)}")
@@ -78,7 +79,7 @@ class Actor:
             current_node = nodes[node_key]
             moves = get_valid_moves(current_node.state)
 
-            current_node.policy = [1 / len(moves) for move in moves]
+            current_node.policy = [1 / len(moves) for _ in moves]
             
         return None
 
@@ -86,14 +87,14 @@ class Actor:
         """
         Assigns a policy to each node in the frontier.
 
-        TODO: Implement a function that takes in a node and returns a policy
+        TODO: Implement a function that takes in a node and returns the action to take based on the
         """
         moves = get_valid_moves(node.state)
         probs = node.policy
 
         return random.choices(moves, weights=probs, k=1)[0]
 
-    def propagate_values(self, nodes, key, stack):
+    def propagate_values(self, nodes, key, stack, completed):
         """
         For nodes that either have no children because we needed the policy, or 
         have children that are all complete, we use the policy assigned in the forward
@@ -105,7 +106,8 @@ class Actor:
         ready = [
             (node_key, node)
             for node_key, node in nodes.items()
-            if node.pending == 0 or (node.children is None and node.policy is not None)
+            if (node.pending == 0 or (node.children is None and node.policy is not None)) and
+            node_key not in completed
         ]
 
         while ready:
@@ -114,13 +116,25 @@ class Actor:
             # Skip if policy not computed yet
             if node.policy is None: continue
 
+            # We process, so add node to completed
+            completed.add(node_key)
+
             # If not traversor, sample action, then step forwards
             current_player = get_current_player(node.state)
 
             if current_player != node.traverser:
                 key += 1
 
-                # Sample out action, and make move
+                # Option 1: Child has been asigned a value
+                if node.children is not None:
+                    _, child_key = node.children[0]
+                    node.value = nodes[child_key].value
+                    nodes[node.parent].pending -= 1
+                    node.pending = 0
+                    continue
+
+
+                # Option 2: Sample out action, and make move
                 i_action = self.apply_policy(node)
                 nodes[key] = Game_Node(
                     state=make_move(node.state, i_action, key),
@@ -353,6 +367,6 @@ if __name__ == "__main__":
     actor1 = Actor(None)
 
     # actor1.traverse_dfs(False)
-    result = actor1.run_batch_data_gen(100, batch_size=4, debug=False)
+    result = actor1.run_batch_data_gen(100, batch_size=500, debug=False)
 
     print("Done with with debug")
