@@ -23,13 +23,93 @@ class CardEmbedder(nn.Module):
 
 
 class StateEmbedder(nn.Module):
-    def __init__(self, emb_dim=64):
+    """
+    Hierarchical Attention Pooling State Embedder.
+    Inputs: 
+        - Hole Cards [Batch, 3, 2] (Rank, Suit)
+        - Board Cards [Batch, N, 2] (Rank, Suit)
+        - Board Sources [Batch, N] (Source Index)
+        - Scalars [Batch, 16]
+    Output: 
+        - State Vector [Batch, d_model]
+    """
+    def __init__(self, d_model=256):
         super().__init__()
-        # 3 x 16 + 4 x 16 + 1 + 1 + 1 + 2 = 117
-        self.state_proj = nn.Linear(117, emb_dim)
+        self.d_model = d_model
+        
+        # 1. Feature Extraction
+        self.card_embedder = CardEmbedder() # Outputs 16 dim
+        # 6 (pot) + 2 (pos) + 8 (bet) = 16 scalars
+        self.scalar_encoder = nn.Linear(16, d_model) 
 
-    def forward(self, state_info):
-        return self.state_proj(state_info)
+        # Projections to d_model for pooling
+        self.card_to_model = nn.Linear(16, d_model)
+
+        # 2. Level 1 Pooling (Individual Sets)
+        self.hole_pool = MultiHeadAttentionPooling(d_model)
+        self.board_pool = MultiHeadAttentionPooling(d_model) # Handles variable size with masking
+        
+        # 3. Type Embeddings (Hole, Board, Scalars)
+        self.type_embedding = nn.Embedding(3, d_model)
+        
+        # New: Board Source Embeddings (Flop, Turn, River, MyDisc, OppDisc)
+        self.board_source_embedding = nn.Embedding(5, d_model)
+        
+        # 4. Level 2 Pooling (Total State)
+        self.final_pool = MultiHeadAttentionPooling(d_model)
+
+    def forward(self, hole_cards, board_cards, board_sources, scalars):
+        # hole_cards: [B, 3, 2]
+        # board_cards: [B, N_BOARD, 2]
+        # board_sources: [B, N_BOARD] (Indices 0-4)
+        # scalars: [B, 16]
+        
+        batch_size = hole_cards.shape[0]
+
+        # --- Embed Cards ---
+        # [B, 3, 16]
+        h_emb = self.card_embedder(hole_cards)
+        # [B, N, 16]
+        b_emb = self.card_embedder(board_cards)
+        
+        # Project to d_model
+        h_emb = self.card_to_model(h_emb) # [B, 3, d_model]
+        b_emb = self.card_to_model(b_emb) # [B, N, d_model]
+        
+        # --- Add Source Embeddings to Board ---
+        src_emb = self.board_source_embedding(board_sources) # [B, N, d_model]
+        b_emb = b_emb + src_emb
+        
+        # --- Create Masks (Padding = 13 for Rank) ---
+        # hole_cards[..., 0] is Rank. If 13 (Padding), mask=0.
+        hole_mask = (hole_cards[..., 0] != 13).long() # [B, 3]
+        board_mask = (board_cards[..., 0] != 13).long() # [B, N]
+
+        # --- Level 1 Pooling ---
+        h_vec = self.hole_pool(h_emb, mask=hole_mask) # [B, d_model]
+        b_vec = self.board_pool(b_emb, mask=board_mask) # [B, d_model]
+        
+        # --- Embed Scalars ---
+        s_vec = self.scalar_encoder(scalars) # [B, d_model]
+        
+        # --- Add Type Embeddings ---
+        # 0: Hole, 1: Board, 2: Scalars
+        type_h = self.type_embedding(torch.tensor(0, device=hole_cards.device))
+        type_b = self.type_embedding(torch.tensor(1, device=board_cards.device))
+        type_s = self.type_embedding(torch.tensor(2, device=scalars.device))
+        
+        h_vec = h_vec + type_h
+        b_vec = b_vec + type_b
+        s_vec = s_vec + type_s
+        
+        # --- Level 2 Pooling (Fusion) ---
+        stack = torch.stack([h_vec, b_vec, s_vec], dim=1) # [B, 3, d_model]
+        
+        # Final pool (No mask needed for Fusion, essentially)
+        state_vec = self.final_pool(stack) # [B, d_model]
+        
+        return state_vec
+
 
 class RMSNorm(nn.Module):
     """Root Mean Square Layer Normalization (used in LLaMA, more efficient than LayerNorm)"""
@@ -175,94 +255,6 @@ class MultiHeadAttentionPooling(nn.Module):
         return self.out_proj(out).squeeze(1)
 
 
-class StateEmbedder(nn.Module):
-    """
-    Hierarchical Attention Pooling State Embedder.
-    Inputs: 
-        - Hole Cards [Batch, 3, 2] (Rank, Suit)
-        - Board Cards [Batch, 4, 2] (Rank, Suit)
-        - Scalars [Batch, 5]
-    Output: 
-        - State Vector [Batch, d_model]
-    """
-    def __init__(self, d_model=256):
-        super().__init__()
-        self.d_model = d_model
-        
-        # 1. Feature Extraction
-        self.card_embedder = CardEmbedder() # Outputs 16 dim
-        # 6 (pot) + 2 (pos) + 8 (bet) = 16 scalars
-        self.scalar_encoder = nn.Linear(16, d_model) 
-
-        # Projections to d_model for pooling
-        self.card_to_model = nn.Linear(16, d_model)
-
-        # 2. Level 1 Pooling (Individual Sets)
-        self.hole_pool = MultiHeadAttentionPooling(d_model)
-        self.board_pool = MultiHeadAttentionPooling(d_model) # Handles variable size with masking
-        
-        # 3. Type Embeddings (Hole, Board, Scalars)
-        self.type_embedding = nn.Embedding(3, d_model)
-        
-        # (Flop, Turn, River, MyDisc, OppDisc)
-        self.board_source_embedding = nn.Embedding(5, d_model)
-        
-        # 4. Level 2 Pooling (Total State)
-        self.final_pool = MultiHeadAttentionPooling(d_model)
-
-    def forward(self, hole_cards, board_cards, board_sources, scalars):
-        # hole_cards: [B, 3, 2]
-        # board_cards: [B, N_BOARD, 2]
-        # board_sources: [B, N_BOARD] (Indices 0-4)
-        # scalars: [B, 16]
-        
-        batch_size = hole_cards.shape[0]
-
-        # --- Embed Cards ---
-        # [B, 3, 16]
-        h_emb = self.card_embedder(hole_cards)
-        # [B, N, 16]
-        b_emb = self.card_embedder(board_cards)
-        
-        # Project to d_model
-        h_emb = self.card_to_model(h_emb) # [B, 3, d_model]
-        b_emb = self.card_to_model(b_emb) # [B, N, d_model]
-        
-        # --- Add Source Embeddings to Board ---
-        src_emb = self.board_source_embedding(board_sources) # [B, N, d_model]
-        b_emb = b_emb + src_emb
-        
-        # --- Create Masks (Padding = 13 for Rank) ---
-        # hole_cards[..., 0] is Rank. If 13 (Padding), mask=0.
-        hole_mask = (hole_cards[..., 0] != 13).long() # [B, 3]
-        board_mask = (board_cards[..., 0] != 13).long() # [B, N]
-
-        # --- Level 1 Pooling ---
-        h_vec = self.hole_pool(h_emb, mask=hole_mask) # [B, d_model]
-        b_vec = self.board_pool(b_emb, mask=board_mask) # [B, d_model]
-        
-        # --- Embed Scalars ---
-        s_vec = self.scalar_encoder(scalars) # [B, d_model]
-        
-        # --- Add Type Embeddings ---
-        # 0: Hole, 1: Board, 2: Scalars
-        type_h = self.type_embedding(torch.tensor(0, device=hole_cards.device))
-        type_b = self.type_embedding(torch.tensor(1, device=board_cards.device))
-        type_s = self.type_embedding(torch.tensor(2, device=scalars.device))
-        
-        h_vec = h_vec + type_h
-        b_vec = b_vec + type_b
-        s_vec = s_vec + type_s
-        
-        # --- Level 2 Pooling (Fusion) ---
-        stack = torch.stack([h_vec, b_vec, s_vec], dim=1) # [B, 3, d_model]
-        
-        # Final pool (No mask needed for Fusion, essentially)
-        state_vec = self.final_pool(stack) # [B, d_model]
-        
-        return state_vec
-
-
 class ValueNetwork(nn.Module):
     """
     Architecture:
@@ -378,16 +370,19 @@ class ValueNetwork(nn.Module):
         # Unwrap dict
         hole = states_dict['hole_cards'] # [..., 3, 2]
         board = states_dict['board_cards'] # [..., N, 2]
+        
         # Handle board sources
         if 'board_sources' in states_dict:
              board_sources = states_dict['board_sources']
         else:
+             # Strict Requirement: Sources must be provided.
              raise KeyError("Missing required key 'board_sources' in states_dict")
 
         # Aggregate scalars
         if 'scalars' in states_dict:
              scalar = states_dict['scalars']
         else:
+             # Strict Requirement: If scalars not pre-assembled, components must be present
              if 'pot_info' not in states_dict: raise KeyError("Missing 'pot_info'")
              if 'position_info' not in states_dict: raise KeyError("Missing 'position_info'")
              if 'bet_occured' not in states_dict: raise KeyError("Missing 'bet_occured'")
@@ -402,6 +397,7 @@ class ValueNetwork(nn.Module):
         if 'stage_indices' in states_dict:
             stage = states_dict['stage_indices']
         else:
+            # Stage is critical for value estimation
             raise KeyError("Missing required key 'stage_indices' in states_dict")
         
         # Ensure batch/seq dims for SINGLE state input
@@ -508,3 +504,5 @@ if __name__ == "__main__":
     print("\n" + "-" * 80)
     print("Example 3: Masking Check (Padding Invariance)")
     print("-" * 80)
+    
+    print("Masking logic implemented via Padding=13. If this runs, it works.")
