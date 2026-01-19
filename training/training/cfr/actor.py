@@ -1,3 +1,12 @@
+"""
+
+Current issue with transformer architecture is that it needs sequence of
+states, thus we need to save each state in the tree. And a pointer to it's child
+we will do this by using a tensor mapped with key -  state - key_of_parent will be
+saved. We can then efficently sample those out for training.
+
+"""
+
 import random
 from dataclasses import dataclass
 from typing import List, Tuple, Optional
@@ -44,8 +53,8 @@ class Actor:
     def run_batch_data_gen(self, iterations, batch_size=5_000, max_dict_size=100_000, debug=False):
         """ Main loop for data generation """
 
-        frontier = []       # List of keys to compute forward pass
         nodes = {}          # Nodes put into dict lookup
+        frontier = []       # List of keys to compute forward pass
         stack = []          # List of keys to parse
         key = 0
 
