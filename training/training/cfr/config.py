@@ -143,4 +143,4 @@ class Street(IntEnum):
 # Current Raise Amount
 # ================================
 
-RAISE_AMOUNT = 100
+RAISE_AMOUNT = 200
