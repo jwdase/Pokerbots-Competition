@@ -42,30 +42,43 @@ class Game_Node:
 
 
 class Actor:
-    def __init__(self, network, data_draw=1_000_000):
+    def __init__(self, network, key=0, data_capacity=1_000_000, shared_memory=None, write_index=None, lock=None, worker_id=None):
         self.network = network
-        self.advantage_memory = []  # Filled with (game-vec, action, reward)
-        self.open_keys = [] # TODO; Implement a way of dynamically saving keys
-        self.data_draw = data_draw
-        self.memory = torch.zeros((data_draw, TensorIndex.LENGTH + NUM_MOVES))
+        self.data_capacity = data_capacity
+        self.memory = torch.zeros((data_capacity, TensorIndex.LENGTH + NUM_MOVES))
+        self.key = key
 
+        # For Multi-Process, we need to create a shared memory pool
+        self.shared_memory = shared_memory
+        self.write_index = write_index
+        self.lock = lock
+        self.worker_id = worker_id
+
+    def write_to_memory(self):
+        """Write data tot he shared memory pool"""
+        idx = self.key
+
+        if idx + self.data_capacity < self.shared_memory.shape[0]:
+            self.shared_memory[idx:idx + self.data_capacity] = self.memory
+
+        return False
 
     def update_network(self, network):
         """Takes in a new network and updates current"""
         self.network = network
 
-    def run_batch_data_gen(self, iterations, batch_size=5_000, error=20_000, debug=False):
+    def run_batch_data_gen(self, batch_size=5_000, error=20_000, debug=False):
         """ Main loop for data generation """
 
         nodes = {}          # Nodes put into dict lookup
         frontier = []       # List of keys to compute forward pass
         stack = []          # List of keys to parse
-        key = 0
 
         # Setup the loop
         i = 0
+        key = self.key
 
-        while key < self.data_draw - error:
+        while key < self.key + self.data_capacity - error:
             # Collect Data: Get new nodes to compute forward pass
             frontier, key = self.collect_batch(nodes, stack, key, batch_size)
 
@@ -79,7 +92,9 @@ class Actor:
             if i % 10 == 0:
                 print(f"Iteration {i} has {len(nodes)} nodes, current key value is {key}")
 
-        return nodes
+        # Once we are done with 1 million traversals, we write to memory
+        self.write_to_memory()
+
 
     def run_inference(self, nodes, frontier):
         """
@@ -410,7 +425,6 @@ if __name__ == "__main__":
     actor1 = Actor(None)
 
     # actor1.traverse_dfs(False)
-    result = actor1.run_batch_data_gen(200, batch_size=500, debug=False)
-    print(f"Advantage Memory Length: {len(actor1.advantage_memory)}")
+    result = actor1.run_batch_data_gen(batch_size=500, debug=False)
 
     print("Done with with debug")
