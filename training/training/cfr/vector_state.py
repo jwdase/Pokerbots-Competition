@@ -28,120 +28,23 @@ CARDS are encoded 0 --> 52; 53 denotes no value
 # 5 : "REVEAL_1"
 # 6 : "REVEAL_2"
 
-from enum import IntEnum
 import torch
 import random
 
-from config import (
-    NUM_CARDS,
-    RANK_TO_INT,
-    SUIT_TO_INT,
-    MOVES_TO_IDX,
-    IDX_TO_MOVES,
-    RAISE_AMOUNT,
-    EMPTY_CARD,
-    MOVES,
-)
+# Constants from Config
+from config import TOTAL_CARDS, RAISE_AMOUNT, EMPTY_CARD
+from config import Moves, TensorIndex, Street
+
+# For decoding helps index moves; comment out in final round
+from config import MOVES_TO_IDX, IDX_TO_MOVES
+
+# For ranking comparison
 from ranking import compare_holdem_hands_int
-
-
-class Moves(IntEnum):
-    """Covers moves indexing"""
-
-    NONE = 0
-
-    # Active Moves
-    CHECK = 1
-    CALL = 2
-    FOLD = 3
-    RAISE = 4
-    REVEAL_0 = 5
-    REVEAL_1 = 6
-    REVEAL_2 = 7
-
 
 P1_ONEHOT = torch.tensor([1, 0], dtype=torch.long)
 P2_ONEHOT = torch.tensor([0, 1], dtype=torch.long)
 P1_D_WEALTH = torch.tensor([1, 2, 399, 398, 0], dtype=torch.long)
 P2_D_WEALTH = torch.tensor([2, 1, 398, 399, 0], dtype=torch.long)
-
-
-class TensorIndex(IntEnum):
-    """Covers indexing for tensors"""
-
-    # Key index int (0 --> inf)
-    KEY_START = 0
-    KEY_END = 1
-
-    # Player One Cards (0 --> 52)
-    PLAYER_ONE_CARDS_START = 1
-    PLAYER_ONE_CARDS_END = 4
-
-    # Player Two Cards (0 --> 52)
-    PLAYER_TWO_CARDS_START = 4
-    PLAYER_TWO_CARDS_END = 7
-
-    # Board Cards (0 --> 52)
-    BOARD_CARDS_START = 7
-    BOARD_CARDS_END = 11
-
-    # Card From Player 1 (0 --> 52)
-    PLAYER_ONE_DISCARD_START = 11
-    PLAYER_ONE_DISCARD_END = 12
-
-    # Discard From Player 2: (0 --> 52)
-    PLAYER_TWO_DISCARD_START = 12
-    PLAYER_TWO_DISCARD_END = 13
-
-    # Number Revealed Board Cards: (0 --> 4)
-    NUMBER_REVEALED_BOARD_CARDS_START = 13
-    NUMBER_REVEALED_BOARD_CARDS_END = 14
-
-    # Dealer: [1, 0]; [0, 1]
-    DEALER_START = 14
-    DEALER_END = 16
-
-    # Current Player: [1, 0]; [0, 1]
-    CURRENT_PLAYER_START = 16
-    CURRENT_PLAYER_END = 18
-
-    # Contains the Street Numerical value
-    STREET_START = 18
-
-    # ONE-Hot for current Street
-    STREET_PREFLOP = 19
-    STREET_FLOP = 20
-    STREET_POSTFLOP = 21
-    STREET_TURN = 22
-    STREET_RIVER = 23
-
-    # Pot Percentage (0 --> 1)
-    POT_SIZE_START = 24
-    POT_SIZE_END = 29
-
-    P1_PIP, P2_PIP, P1_STACK, P2_STACK, _ = tuple(
-        i for i in range(POT_SIZE_START, POT_SIZE_END)
-    )
-
-    # History  (0 --> 8); size 16
-    HISTORY_START = 29
-    HISTORY_END = 45
-
-    HISTORY_LEN_START = 45
-    HISTORY_LEN_END = 46
-
-    # Total Length
-    LENGTH = 46
-
-
-class Street(IntEnum):
-    """Represents Progression State"""
-    PREFLOP = 0
-    FLOP = 1
-    POSTFLOP = 2
-    TURN = 3
-    RIVER = 4
-
 
 def gen_root(dealer, key):
     """Generate the root node"""
@@ -152,7 +55,7 @@ def gen_root(dealer, key):
     tensor[TensorIndex.KEY_START] = key
 
     # Put in cards values
-    cards = torch.randperm(len(NUM_CARDS))[:10]
+    cards = torch.randperm(TOTAL_CARDS)[:10]
     tensor[TensorIndex.PLAYER_ONE_CARDS_START : TensorIndex.BOARD_CARDS_END] = cards
 
     # Denotes each contribution is empty right now
