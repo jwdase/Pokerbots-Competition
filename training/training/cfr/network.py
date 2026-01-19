@@ -3,7 +3,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 import math
 
-from config import MOVES
+from config import Moves
 from rotary_embedding_torch import RotaryEmbedding
 
 
@@ -199,17 +199,21 @@ class StateEmbedder(nn.Module):
 
         # 2. Level 1 Pooling (Individual Sets)
         self.hole_pool = MultiHeadAttentionPooling(d_model)
-        self.board_pool = MultiHeadAttentionPooling(d_model)
+        self.board_pool = MultiHeadAttentionPooling(d_model) # Handles variable size with masking
         
         # 3. Type Embeddings (Hole, Board, Scalars)
         self.type_embedding = nn.Embedding(3, d_model)
         
+        # (Flop, Turn, River, MyDisc, OppDisc)
+        self.board_source_embedding = nn.Embedding(5, d_model)
+        
         # 4. Level 2 Pooling (Total State)
         self.final_pool = MultiHeadAttentionPooling(d_model)
 
-    def forward(self, hole_cards, board_cards, scalars):
+    def forward(self, hole_cards, board_cards, board_sources, scalars):
         # hole_cards: [B, 3, 2]
-        # board_cards: [B, 4, 2]
+        # board_cards: [B, N_BOARD, 2]
+        # board_sources: [B, N_BOARD] (Indices 0-4)
         # scalars: [B, 16]
         
         batch_size = hole_cards.shape[0]
@@ -217,23 +221,31 @@ class StateEmbedder(nn.Module):
         # --- Embed Cards ---
         # [B, 3, 16]
         h_emb = self.card_embedder(hole_cards)
-        # [B, 4, 16]
+        # [B, N, 16]
         b_emb = self.card_embedder(board_cards)
         
         # Project to d_model
         h_emb = self.card_to_model(h_emb) # [B, 3, d_model]
-        b_emb = self.card_to_model(b_emb) # [B, 4, d_model]
+        b_emb = self.card_to_model(b_emb) # [B, N, d_model]
         
+        # --- Add Source Embeddings to Board ---
+        src_emb = self.board_source_embedding(board_sources) # [B, N, d_model]
+        b_emb = b_emb + src_emb
+        
+        # --- Create Masks (Padding = 13 for Rank) ---
+        # hole_cards[..., 0] is Rank. If 13 (Padding), mask=0.
+        hole_mask = (hole_cards[..., 0] != 13).long() # [B, 3]
+        board_mask = (board_cards[..., 0] != 13).long() # [B, N]
+
         # --- Level 1 Pooling ---
-        h_vec = self.hole_pool(h_emb) # [B, d_model]
-        b_vec = self.board_pool(b_emb) # [B, d_model]
+        h_vec = self.hole_pool(h_emb, mask=hole_mask) # [B, d_model]
+        b_vec = self.board_pool(b_emb, mask=board_mask) # [B, d_model]
         
         # --- Embed Scalars ---
         s_vec = self.scalar_encoder(scalars) # [B, d_model]
         
         # --- Add Type Embeddings ---
         # 0: Hole, 1: Board, 2: Scalars
-        # [1, d_model] via broadcasting behavior or explicit index
         type_h = self.type_embedding(torch.tensor(0, device=hole_cards.device))
         type_b = self.type_embedding(torch.tensor(1, device=board_cards.device))
         type_s = self.type_embedding(torch.tensor(2, device=scalars.device))
@@ -243,10 +255,9 @@ class StateEmbedder(nn.Module):
         s_vec = s_vec + type_s
         
         # --- Level 2 Pooling (Fusion) ---
-        # Stack: [B, 3, d_model]
-        stack = torch.stack([h_vec, b_vec, s_vec], dim=1)
+        stack = torch.stack([h_vec, b_vec, s_vec], dim=1) # [B, 3, d_model]
         
-        # Final pool
+        # Final pool (No mask needed for Fusion, essentially)
         state_vec = self.final_pool(stack) # [B, d_model]
         
         return state_vec
@@ -255,7 +266,7 @@ class StateEmbedder(nn.Module):
 class ValueNetwork(nn.Module):
     """
     Architecture:
-    - Input: Structured game state components
+    - Input: Structured game state components (Hole, Board with Sources, Scalars)
     - Hierarchical Attention Pooling (StateEmbedder)
     - Transformer blocks (Sequence History)
     - Attention pooling (Sequence Aggregation)
@@ -313,25 +324,28 @@ class ValueNetwork(nn.Module):
         elif isinstance(module, nn.Embedding):
             torch.nn.init.normal_(module.weight, mean=0.0, std=0.02)
 
-    def forward(self, hole_cards, board_cards, scalars, stage_indices=None, mask=None):
+    def forward(self, hole_cards, board_cards, board_sources, scalars, stage_indices=None, mask=None):
         """
         Args:
             hole_cards: [batch, seq_len, 3, 2]
-            board_cards: [batch, seq_len, 4, 2]
+            board_cards: [batch, seq_len, N_BOARD, 2]
+            board_sources: [batch, seq_len, N_BOARD]
             scalars: [batch, seq_len, 16]
             stage_indices: [batch, seq_len]
             mask: [batch, seq_len]
         """
         batch_size, seq_len, _, _ = hole_cards.shape
+        _, _, n_board, _ = board_cards.shape
         
         # Flatten sequence for embedding: [batch * seq, ...]
         hole_flat = hole_cards.view(-1, 3, 2)
-        board_flat = board_cards.view(-1, 4, 2)
+        board_flat = board_cards.view(-1, n_board, 2)
+        sources_flat = board_sources.view(-1, n_board)
         scalars_flat = scalars.reshape(-1, 16)
         
         # Embed states
         # [batch * seq, d_model]
-        x = self.state_embedder(hole_flat, board_flat, scalars_flat)
+        x = self.state_embedder(hole_flat, board_flat, sources_flat, scalars_flat)
         
         # Reshape back to sequence: [batch, seq, d_model]
         x = x.view(batch_size, seq_len, self.d_model)
@@ -362,41 +376,47 @@ class ValueNetwork(nn.Module):
         Expects dict from GameState.to_tensor().
         """
         # Unwrap dict
-        hole = states_dict['hole_cards'] # [..., 3]
-            
-        board = states_dict['board_cards']
-        
+        hole = states_dict['hole_cards'] # [..., 3, 2]
+        board = states_dict['board_cards'] # [..., N, 2]
+        # Handle board sources
+        if 'board_sources' in states_dict:
+             board_sources = states_dict['board_sources']
+        else:
+             raise KeyError("Missing required key 'board_sources' in states_dict")
+
         # Aggregate scalars
-        # state.py keys: 'pot_info' [6], 'position_info' [2], 'bet_occured' [8]
-        # We need to concatenate them to [16]
-        
-        # Check if batch dim exists
         if 'scalars' in states_dict:
-             # If passed pre-processed
              scalar = states_dict['scalars']
         else:
+             if 'pot_info' not in states_dict: raise KeyError("Missing 'pot_info'")
+             if 'position_info' not in states_dict: raise KeyError("Missing 'position_info'")
+             if 'bet_occured' not in states_dict: raise KeyError("Missing 'bet_occured'")
+             
              p1 = states_dict['pot_info']
              p2 = states_dict['position_info']
              p3 = states_dict['bet_occured']
              
-             # If these are single tensors [D], concat dim 0. If batch [B, D], concat dim 1.
              dim = -1
              scalar = torch.cat([p1, p2, p3], dim=dim)
 
-        stage = states_dict.get('stage_indices', None)
+        if 'stage_indices' in states_dict:
+            stage = states_dict['stage_indices']
+        else:
+            raise KeyError("Missing required key 'stage_indices' in states_dict")
         
-        # Ensure batch/seq dims
-        # If single state, hole is [3, 2]. We need [1, 1, 3, 2]
+        # Ensure batch/seq dims for SINGLE state input
         if hole.dim() == 2: 
              hole = hole.unsqueeze(0).unsqueeze(0)
              board = board.unsqueeze(0).unsqueeze(0)
+             board_sources = board_sources.unsqueeze(0).unsqueeze(0)
              scalar = scalar.unsqueeze(0).unsqueeze(0)
              if stage is not None: stage = stage.unsqueeze(0).unsqueeze(0)
-        elif hole.dim() == 3:
+        
+        elif hole.dim() == 3: # [Batch, 3, 2]
              pass
 
         with torch.no_grad():
-            regrets = self.forward(hole, board, scalar, stage)
+            regrets = self.forward(hole, board, board_sources, scalar, stage)
         
         return regrets.squeeze(0) if regrets.shape[0] == 1 else regrets
 
@@ -417,7 +437,7 @@ if __name__ == "__main__":
     print(f"  Total parameters: {total_params:,}")
     print(f"  Trainable parameters: {trainable_params:,}")
 
-    # Example 1: Single Sequence
+    # Example 1: Single Game Sequence
     print("\n" + "-" * 80)
     print("Example 1: Single Game Sequence")
     print("-" * 80)
@@ -425,25 +445,35 @@ if __name__ == "__main__":
     batch_size = 2
     seq_len = 8
     
-    # Random card indices (Rank: 0-13, Suit: 0-4)
-    hole_cards = torch.randint(0, 14, (batch_size, seq_len, 3, 2))
-    hole_cards[..., 1] = torch.randint(0, 5, (batch_size, seq_len, 3)) # constrain suits
+    # Random card indices (Rank: 0-12, Padding=13, Suit: 0-4)
+    # Hole: 3 cards
+    hole_cards = torch.randint(0, 13, (batch_size, seq_len, 3, 2))
+    hole_cards[..., 1] = torch.randint(0, 5, (batch_size, seq_len, 3))
     
-    board_cards = torch.randint(0, 14, (batch_size, seq_len, 4, 2))
-    board_cards[..., 1] = torch.randint(0, 5, (batch_size, seq_len, 4))
+    # Board: 6 cards (Simulate partial board with padding)
+    board_cards = torch.randint(0, 13, (batch_size, seq_len, 6, 2))
+    board_cards[..., 1] = torch.randint(0, 5, (batch_size, seq_len, 6))
+    
+    # Add Padding to last 2 cards (as if Preflop/Flop)
+    board_cards[:, :, 4:, 0] = 13 # Rank 13 = Padding
+    board_cards[:, :, 4:, 1] = 4  # Suit 4 = Padding (optional)
+    
+    # Sources: 0=Flop, 1=Turn, 2=River, 3=MyDisc, 4=OppDisc
+    board_sources = torch.randint(0, 5, (batch_size, seq_len, 6))
     
     scalars = torch.randn(batch_size, seq_len, 16)
     stage_indices = torch.randint(0, 4, (batch_size, seq_len))
     
-    regrets = network(hole_cards, board_cards, scalars, stage_indices)
+    regrets = network(hole_cards, board_cards, board_sources, scalars, stage_indices)
     
     print(f"Input batch: {batch_size}, seq_len: {seq_len}")
     print(f"Hole Cards: {hole_cards.shape}")
     print(f"Board Cards: {board_cards.shape}")
+    print(f"Board Sources: {board_sources.shape}")
     print(f"Output Regrets: {regrets.shape}") # Should be [Batch, 7]
     print(f"Values: {regrets[0].tolist()}")
 
-    # Example 2: Permutation Invariance Check
+    # Example 2: Permutation Invariance Check (Hole Cards)
     print("\n" + "-" * 80)
     print("Example 2: Permutation Invariance Check (Hole Cards)")
     print("-" * 80)
@@ -454,17 +484,18 @@ if __name__ == "__main__":
     # Original
     h1 = hole_cards[0:1, 0:1, :, :] # [1, 1, 3, 2]
     b1 = board_cards[0:1, 0:1, :, :]
+    src1 = board_sources[0:1, 0:1, :]
     s1 = scalars[0:1, 0:1, :]
     st1 = stage_indices[0:1, 0:1]
     
-    out1 = network(h1, b1, s1, st1)
+    out1 = network(h1, b1, src1, s1, st1)
     
     # Permuted Hole Cards (Swap card 0 and 1)
     h2 = h1.clone()
     h2[0, 0, 0, :] = h1[0, 0, 1, :]
     h2[0, 0, 1, :] = h1[0, 0, 0, :]
     
-    out2 = network(h2, b1, s1, st1)
+    out2 = network(h2, b1, src1, s1, st1)
     
     diff = (out1 - out2).abs().max().item()
     print(f"Max difference after swapping hole cards: {diff:.8f}")
@@ -473,4 +504,7 @@ if __name__ == "__main__":
     else:
         print("FAILURE: Output changed!")
 
-    
+    # Example 3: Masking Check (Padding should be ignored)
+    print("\n" + "-" * 80)
+    print("Example 3: Masking Check (Padding Invariance)")
+    print("-" * 80)
