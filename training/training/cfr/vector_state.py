@@ -341,10 +341,10 @@ def history_update(state, new_move):
 
 
 def make_move_interactive(state, enc):
-    return make_move(state, MOVES_TO_IDX[enc])
+    return make_move(state, MOVES_TO_IDX[enc], 0)
 
 
-def make_move(state, move):
+def make_move(state, move, key):
     """
     Code to make a new move, returns a new state vector
 
@@ -364,6 +364,9 @@ def make_move(state, move):
     current_player = get_current_player(state)
     street = get_street(state)
     dealer = get_dealer(state)
+
+    # Updates key value
+    update_key(new_state, key)
 
     # Update current player
     new_player = 3 - current_player

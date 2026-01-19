@@ -35,6 +35,7 @@ EMPTY_CARD = 52
 class Moves(IntEnum):
     """Covers moves indexing"""
     NONE = 0
+    
     CHECK = 1
     CALL = 2
     FOLD = 3
@@ -45,7 +46,8 @@ class Moves(IntEnum):
 
 MOVES_TO_IDX = {move.name : move.value for move in Moves}
 IDX_TO_MOVES = {move.value : move.name for move in Moves}
-NUM_MOVES = len(MOVES_TO_IDX)
+ALL_MOVES = list(Moves)
+NUM_MOVES = len(ALL_MOVES)
 
 # ================================
 # TensorIndex
@@ -142,4 +144,4 @@ class Street(IntEnum):
 # Current Raise Amount
 # ================================
 
-RAISE_AMOUNT = 100
+RAISE_AMOUNT = 200

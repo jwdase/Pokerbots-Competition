@@ -1,46 +1,310 @@
+"""
+
+Current issue with transformer architecture is that it needs sequence of
+states, thus we need to save each state in the tree. And a pointer to it's child
+we will do this by using a tensor mapped with key -  state - key_of_parent will be
+saved. We can then efficently sample those out for training.
+
+"""
+
 import random
+from dataclasses import dataclass
+from typing import List, Tuple, Optional
+from collections.abc import Iterable
+
+
 import torch
 
-from network import ValueNetwork
-from vector_state import gen_root, is_terminal, make_move, get_valid_moves, update_key, get_current_player, get_key, state_to_string
+# from network import ValueNetwork
+from vector_state import (
+    gen_root,
+    is_terminal,
+    make_move,
+    get_valid_moves,
+    get_current_player,
+    get_key,
+    state_to_string,
+)
 
-from config import NUM_MOVES
+from config import NUM_MOVES, ALL_MOVES
 from config import Moves
+
+@dataclass
+class Game_Node:
+    value: Optional[float] = None
+    state: Optional[torch.Tensor] = None
+    policy: Optional[torch.Tensor] = None
+    parent: Optional[int] = None
+    children: Optional[List[Tuple[int, int]]] = None
+    pending: Optional[int] = None
+    traverser: Optional[int] = None
+
 
 class Actor:
     def __init__(self, network):
         self.network = network
-        self.advantage_memory = [] # Filled with (game-vec, action, reward)
+        self.advantage_memory = []  # Filled with (game-vec, action, reward)
+        self.open_keys = [] # TODO; Implement a way of dynamically saving keys
 
     def update_network(self, network):
         """Takes in a new network and updates current"""
         self.network = network
 
+    def run_batch_data_gen(self, iterations, batch_size=5_000, max_dict_size=100_000, debug=False):
+        """ Main loop for data generation """
+
+        nodes = {}          # Nodes put into dict lookup
+        frontier = []       # List of keys to compute forward pass
+        stack = []          # List of keys to parse
+        key = 0
+
+        # Setup the loop
+        i = 0
+
+        while i < iterations:
+            # Collect Data: Get new nodes to compute forward pass
+            frontier, key = self.collect_batch(nodes, stack, key, batch_size, max_dict_size)
+
+            # Perform Forward Pass: Get policy for each node
+            self.run_inference(nodes, frontier)
+
+            # Update values: Propogate values up the tree and selects actions for collect_batch to find
+            key = self.propagate_values(nodes, key, stack)
+            i += 1
+
+            if i % 10 == 0:
+                print(f"Iteration {i} has {len(nodes)} nodes")
+
+        return nodes
+
+    def run_inference(self, nodes, frontier):
+        """
+        Runs the forward pass on data which is batched.
+
+        TODO: Implement the forward pass code for the batched data
+        
+        """
+
+        for node_key in frontier:
+            current_node = nodes[node_key]
+            moves = get_valid_moves(current_node.state)
+
+            current_node.policy = [1 / len(moves) for _ in moves]
+            
+        return None
+
+    def apply_policy(self, node):
+        """
+        Assigns a policy to each node in the frontier.
+
+        TODO: Implement a function that takes in a node and returns the action to take based on the
+        """
+        moves = get_valid_moves(node.state)
+        probs = node.policy
+
+        return random.choices(moves, weights=probs, k=1)[0]
+
+    def collect_batch(self, nodes, stack, key, batch_size, max_dict_size, debug=False):
+        """
+        We take in a the a stack which is a list of all the keys for the nodes
+        that we need to traverse next. We then continue filling that stack untill
+        we have achieved the batch size. Once we have achieved the batch size, we
+        return the frontier and the new starting key.
+        """
+        frontier = [] # List of keys to compute forward pass
+
+        # Fill a batch by traversing the frontier
+        while len(frontier) < batch_size:
+
+            # Spawn a new node for traversal, if under dict size limit
+            if len(stack) == 0 and len(nodes) <= max_dict_size:
+                key += 1
+                traverser = random.randint(1, 2)
+                current_node = Game_Node(state=gen_root(traverser, key), traverser=traverser)
+                nodes[key] = current_node
+                current_key = key
+
+            # Exit if over dict size limit
+            elif len(stack) == 0 and len(nodes) > max_dict_size:
+                return frontier, key
+
+            # Get node from stack for traversal
+            else:
+                current_key = stack.pop()
+                current_node = nodes[current_key]
+                traverser = current_node.traverser
+
+            if debug:
+                print(state_to_string(current_node.state))
+
+            # Get local values
+            current_player = get_current_player(current_node.state)
+
+            # If terminal node, then save value
+            is_terminal_bool, reward, recipient = is_terminal(current_node.state)
+
+            if is_terminal_bool is True:
+                current_node.value = reward if recipient == traverser else -reward
+                
+                # Update parent to pend on one less
+                parent_node = nodes.get(current_node.parent, None)
+                if parent_node is not None:
+                    parent_node.pending -= 1
+                continue
+
+            # If traverser node, then sample all actions
+            if current_player == traverser:
+
+                children = []
+                for i_action in get_valid_moves(current_node.state):
+                    key += 1
+
+                    # Place new game in stack queue, their pendings will be 1 b/c only
+                    # one child for non-traverser nodes
+                    nodes[key] = Game_Node(
+                        state=make_move(current_node.state, i_action, key),
+                        parent=current_key,
+                        traverser=traverser,
+                    )
+
+                    # Next key
+                    stack.append(key)
+                    children.append((i_action, key))
+
+                nodes[current_key].children = children
+                nodes[current_key].pending = len(children)
+
+            # Regardless, add frontier to the forward pass queue
+            frontier.append(current_key)
+        
+        return frontier, key
+
+    def propagate_values(self, nodes, key, stack):
+        """
+        For nodes that either have no children because we needed the policy, or 
+        have children that are all complete, we use the policy assigned in the forward
+        pass to either sample an action and step forwards, or use the policy to calculate
+        regret which is saved in "self.advantage_memory"
+        """
+
+        # Get parents, and assign all that have 0 children as ready
+        ready = [
+            (node_key, node)
+            for node_key, node in nodes.items()
+            if (node.pending == 0 or (node.children is None and node.policy is not None))
+        ]
+
+        while ready:
+            node_key, node = ready.pop()
+
+            # If not traversor, sample action, then step forwards
+            current_player = get_current_player(node.state)
+
+            if current_player != node.traverser:
+
+                # Option 1: Child has been asigned a value
+                if node.children is not None:
+                    _, child_key = node.children[0]
+                    node.value = nodes[child_key].value
+
+                    # Root check, if not root, then add parent to ready list
+                    if node.parent is not None:
+                        parent_node = nodes[node.parent]
+                        parent_node.pending -= 1
+
+                        if parent_node.pending == 0:
+                            ready.append((node.parent, parent_node))
+
+                    # Remove child, because value has propogated to parent
+                    del nodes[child_key]
+
+                    # If root, remove future node
+                    if node.parent is None:
+                        del nodes[node_key]
+
+                    # Mark as processed so we don't process again
+                    node.pending = None
+    
+                    continue
+
+                
+                # Option 2: Sample out action, and make move
+                key += 1
+                i_action = self.apply_policy(node)
+                nodes[key] = Game_Node(
+                    state=make_move(node.state, i_action, key),
+                    parent=node_key,
+                    traverser=node.traverser
+                    )
+                
+                # Save as children and add to stack
+                node.children = [(i_action, key)]
+                node.pending = 1
+                stack.append(key)
+
+            # If traversor, solve for regret
+            else:
+                node_val = 0
+                values = torch.zeros(NUM_MOVES)
+
+                # Updates regrets by assigning them
+                for prob, (i_action, child_key) in zip(node.policy, node.children):
+                    node_val += prob * nodes[child_key].value
+                    values[i_action] = nodes[child_key].value
+
+                    del nodes[child_key]
+
+                self.advantage_memory.append(
+                    (node.state, torch.clamp(values - node_val, min=0.0))
+                )
+
+                # Assign value and mark as processed
+                node.value = node_val
+                node.pending = None
+
+                # If no parent, then root
+                if node.parent is None:
+                    del nodes[node_key]
+                    continue
+                
+                parent = nodes[node.parent]
+                parent.pending -= 1
+
+                # If parent is now ready, add to ready list
+                if parent.pending == 0:
+                    ready.append((node.parent, parent))
+
+        return key
+
+
     def traverse_dfs(self, debug):
-        """Same code as traverse just dfs"""
+        """
+        Game State DFS Traversal 
+        Starts from one node
+        
+        """
 
         # Create an initial state, fill queue
-        key = 0
+        key = 1
         traverser = random.randint(1, 2)
         state = gen_root(traverser, key)
 
         stack = [(state, False)]
 
-        value = {}              # Stores Node Value, indexed by key
-        probs = {}              # Stores Probability for each node, indexed by key
-        children_dict = {}      # Stores tensor of child index
+        # Reference Values
+        value: Dict[int, float] = {}
+        children_dict: Dict[int, Tuple[Policy, Key]] = {}
 
         while stack:
             # Remove last element from queue
             current_node, done = stack.pop()
 
-            # Get values for while loop pass
-            current_player = get_current_player(current_node)
-            current_key = get_key(current_node)
-
-            # Move for debugging start
             if debug:
                 print(state_to_string(current_node))
+
+            # Get values for pass
+            current_player = get_current_player(current_node)
+            current_key = get_key(current_node)
 
             # Option 1: terminal node and do not get children
             is_terminal_bool, reward, recipient = is_terminal(current_node)
@@ -56,98 +320,71 @@ class Actor:
                     node_val = 0
                     values = torch.zeros(NUM_MOVES)
 
-                    # Put in vector: 
-                    # i_action : index of actions
-                    # child_key : child referenced from action
-                    # prob : prob of that child key
-
-                    for i_action, (child_key, prob) in enumerate(zip(children_dict[current_key].tolist(), probs[current_key])):
-                        # If no pointer then this was not a path explored
+                    # Updates regrets
+                    for i_action, prob, child_key in zip(
+                        ALL_MOVES, *children_dict[current_key]
+                    ):
                         if child_key == 0:
                             continue
 
                         # Otherwise assign values for children
-                        node_val += (prob * value[child_key])
+                        node_val += prob * value[child_key]
                         values[i_action] = value[child_key]
 
                     self.advantage_memory.append(
-                        (current_node, torch.clamp(values - node_val, min=0.))
+                        (current_node, torch.clamp(values - node_val, min=0.0))
                     )
 
                     # Store this node's value for parent
                     value[current_key] = node_val
 
-                # For non-traverser, just propagate child value
+                # For Non-Traverser backprop values
                 else:
-                    # Should have exactly one child tracked
-                    children_vec = children_dict[current_key]
-
-                    child_key = children_vec[children_vec != 0].tolist()
-                    assert len(child_key) == 1, f"There should only be one child, but got {child_key}"
-
-                    value[current_key] = value[child_key[0]]
+                    # Passes Child Value Up
+                    _, child_key = children_dict[current_key]
+                    value[current_key] = value[child_key]
 
             # Option 3: Explore the neighbors of the node
             else:
                 stack.append((current_node, True))
 
-                # If traversing player == current, sample all actions
+                # New key, and sample policy
+                pi = self.regret_matching(current_node, get_valid_moves(current_node))
+
+                # Choice 1: Sample all actions
                 if current_player == traverser:
-                    pi = self.regret_matching(current_node, get_valid_moves(current_node))
-                    probs[current_key] = pi
 
-                    # Setup for marking new states keys
-                    new_key = current_key + 1
-
-                    # Keys to save
-                    children_dict[current_key] = torch.zeros(NUM_MOVES, dtype=torch.long)
+                    # Setup key reference
+                    key_ref = [0] * NUM_MOVES
 
                     # Sample All Actions
-                    for i_action, prob in enumerate(pi):
+                    for i_action, prob in zip(ALL_MOVES, pi):
+
                         # Ignore the non-valid moves
                         if prob == 0:
                             continue
 
-                        new_game = make_move(current_node, i_action)
-                        update_key(new_game, new_key)
-
-                        # Add child to stack
+                        key += 1
+                        # Make new Game, add to stack, update reference
+                        new_game = make_move(current_node, i_action, key)
                         stack.append((new_game, False))
+                        key_ref[i_action] = key
 
-                        # Add child key to current key
-                        children_dict[current_key][i_action] = new_key
+                    children_dict[current_key] = (pi, key_ref)
 
-                        # Increment new key
-                        new_key += 1
-                        
-                
-                # If non traversing player just use one action sampled
+                # Choice 2: Just use one action sampled
                 else:
-                    pi = self.regret_matching(current_node, get_valid_moves(current_node))
+                    # Get action index
                     i_action = self.sample_action(pi)
 
-                    # Array of zeros with one at index of i_action
-                    # Save this in probability array
-                    probs[current_key] = torch.zeros(NUM_MOVES)
-                    probs[current_key][i_action] = 1.0
-
-                    # Sample action
-                    new_key = current_key + 1
-                    
-                    # Make a new Game
-                    new_game = make_move(current_node, i_action)
-                    update_key(new_game, new_key)
-
-                    # Add child to stack
+                    # Make a new Game, add to stack, update children
+                    key += 1
+                    new_game = make_move(current_node, i_action, key)
                     stack.append((new_game, False))
+                    children_dict[current_key] = (None, key)
 
-                    # Update children
-                    children_dict[current_key] = torch.zeros(NUM_MOVES, dtype=torch.long)
-                    children_dict[current_key][i_action] = new_key
-
-                    
     def regret_matching(self, game_state, possible_moves):
-        """ 
+        """
         Get's regrets from network and returns actions with proboabilities
 
         Returns a tensor with probabilities for each move; 0 denots no prob
@@ -161,16 +398,16 @@ class Actor:
 
         return moves
 
-
     def sample_action(self, policy):
-        """ Samples action from policy network """
+        """Samples action from policy network"""
         return random.choices(list(range(NUM_MOVES)), weights=(policy.tolist()))[0]
 
 
 if __name__ == "__main__":
-    actor1 = Actor(ValueNetwork())
+    actor1 = Actor(None)
 
-    
-    actor1.traverse_dfs(True)
+    # actor1.traverse_dfs(False)
+    result = actor1.run_batch_data_gen(200, batch_size=500, debug=False)
+    print(f"Advantage Memory Length: {len(actor1.advantage_memory)}")
 
-    print('Done with with debug')
+    print("Done with with debug")
