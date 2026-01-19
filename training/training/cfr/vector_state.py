@@ -46,7 +46,7 @@ P2_ONEHOT = torch.tensor([0, 1], dtype=torch.long)
 P1_D_WEALTH = torch.tensor([1, 2, 399, 398, 0], dtype=torch.long)
 P2_D_WEALTH = torch.tensor([2, 1, 398, 399, 0], dtype=torch.long)
 
-def gen_root(dealer, key):
+def gen_root(dealer, key, parent_key):
     """Generate the root node"""
     # Vector of length LENGTH
     tensor = torch.zeros(TensorIndex.LENGTH, dtype=torch.long)
@@ -82,6 +82,8 @@ def gen_root(dealer, key):
     tensor[TensorIndex.POT_SIZE_START : TensorIndex.POT_SIZE_END] = (
         P1_D_WEALTH if dealer == 1 else P2_D_WEALTH
     )
+
+    tensor[TensorIndex.PARENT_KEY] = parent_key
 
     return tensor
 
@@ -341,10 +343,10 @@ def history_update(state, new_move):
 
 
 def make_move_interactive(state, enc):
-    return make_move(state, MOVES_TO_IDX[enc], 0)
+    return make_move(state, MOVES_TO_IDX[enc], 0, 0)
 
 
-def make_move(state, move, key):
+def make_move(state, move, key, parent_key=0):
     """
     Code to make a new move, returns a new state vector
 
@@ -367,6 +369,7 @@ def make_move(state, move, key):
 
     # Updates key value
     update_key(new_state, key)
+    new_state[TensorIndex.PARENT_KEY] = parent_key
 
     # Update current player
     new_player = 3 - current_player
@@ -484,7 +487,7 @@ def state_to_string(state):
 
 
 if __name__ == "__main__":
-    x1 = gen_root(1, 1)
+    x1 = gen_root(1, 1, 1)
     print("Initial state:")
     print(state_to_string(x1))
 

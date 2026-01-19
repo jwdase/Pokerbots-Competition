@@ -119,8 +119,10 @@ class TensorIndex(IntEnum):
     HISTORY_LEN_START = 45
     HISTORY_LEN_END = 46
 
+    PARENT_KEY = 46
+
     # Total Length
-    LENGTH = 46
+    LENGTH = 47
 
 # ================================
 # Represents progression through game state
