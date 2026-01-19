@@ -35,6 +35,7 @@ EMPTY_CARD = 52
 class Moves(IntEnum):
     """Covers moves indexing"""
     NONE = 0
+    
     CHECK = 1
     CALL = 2
     FOLD = 3
