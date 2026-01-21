@@ -484,7 +484,7 @@ def state_to_string(state):
 
 
 if __name__ == "__main__":
-    x1 = gen_root(1, 1, 1)
+    x1 = gen_root(1, 1)
     print("Initial state:")
     print(state_to_string(x1))
 

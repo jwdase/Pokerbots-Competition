@@ -6,10 +6,9 @@ from network import ValueNetwork
 
 mp.set_start_method('spawn', force=True)
 
-DATA_CAPACITY = 1_000_000
 
 
-def worker_fn(worker_id, shared_memory, write_offset, batch_size, state_dict):
+def worker_fn(worker_id, shared_memory, batch_size, state_dict, rounds, per_round_data):
     """
     Worker function that creates its own network from shared state_dict.
     """
@@ -20,23 +19,30 @@ def worker_fn(worker_id, shared_memory, write_offset, batch_size, state_dict):
     
     actor = Actor(
         network=network,
-        key=worker_id * DATA_CAPACITY,
-        data_capacity=DATA_CAPACITY,
+        data_capacity=per_round_data,
         shared_memory=shared_memory,
         worker_id=worker_id
     )
     
     print(f"Worker {worker_id} starting...")
-    actor.run_batch_data_gen(batch_size=batch_size)
+
+    for i in range(rounds):
+        # Calculation for where to enter data on index
+
+        index = (worker_id + i) * per_round_data
+        actor.run_batch_data_gen(
+            batch_size=batch_size,
+            index=index
+            )
+
     print(f"Worker {worker_id} finished")
 
 
-def run_parallel_actors(num_workers=4, batch_size=500, network=None):
+def run_parallel_actors(num_workers=4, per_round_data = 40_000, batch_size=500, total_data=1_000_000, network=None):
     """
     Launch multiple actor processes with shared memory pool.
     Each worker gets a copy of the network weights.
     """
-    total_capacity = num_workers * DATA_CAPACITY
     row_size = TensorIndex.LENGTH + NUM_MOVES
     
     # Create network if not provided
@@ -51,16 +57,18 @@ def run_parallel_actors(num_workers=4, batch_size=500, network=None):
         state_dict[key] = state_dict[key].share_memory_()
     
     # Create shared memory tensor for training data
-    shared_memory = torch.zeros((total_capacity, row_size), dtype=torch.float32)
+    shared_memory = torch.zeros((total_data, row_size), dtype=torch.float32)
     shared_memory.share_memory_()
+
+    # Figures out the number of rounds per a work - must be an int
+    rounds = int(total_data / (num_workers * per_round_data))
     
     # Spawn worker processes
     processes = []
     for i in range(num_workers):
-        write_offset = i * DATA_CAPACITY
         p = mp.Process(
             target=worker_fn,
-            args=(i, shared_memory, write_offset, batch_size, state_dict)
+            args=(i, shared_memory, batch_size, state_dict, rounds, per_round_data)
         )
         p.start()
         processes.append(p)
@@ -78,6 +86,6 @@ if __name__ == "__main__":
     network = ValueNetwork()
     # network.load_state_dict(torch.load("model.pt"))  # If you have saved weights
     
-    data = run_parallel_actors(num_workers=4, batch_size=500, network=network)
+    data = run_parallel_actors(num_workers=4, batch_size=500, per_round_data=40_000, total_data=320_000, network=network)
     print(f"Collected data shape: {data.shape}")
     torch.save(data, "training_data.pt")

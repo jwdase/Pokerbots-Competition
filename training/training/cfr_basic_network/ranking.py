@@ -15,8 +15,7 @@ from __future__ import annotations
 
 from itertools import combinations
 from typing import Iterable, List, Optional, Sequence, Tuple
-
-EMPTY_CARD = 53  # adjust if different
+from config import EMPTY_CARD
 
 
 # ---------- card decoding (int -> rank/suit) ----------

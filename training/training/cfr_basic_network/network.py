@@ -232,7 +232,6 @@ if __name__ == "__main__":
     # Create dummy batch
     B = 4
     dummy_states = torch.zeros(B, TensorIndex.LENGTH, dtype=torch.long)
-    dummy_perspective = torch.tensor([1, 2, 1, 2])
     
-    output = network(dummy_states, dummy_perspective)
+    output = network(dummy_states)
     print(f"Output shape: {output.shape}")  # Should be [4, NUM_MOVES]
