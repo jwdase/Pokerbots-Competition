@@ -17,6 +17,8 @@ def main(
     batch_size=5_000,
     train_epochs=5,
     train_batch_size=10_000,
+    per_round_data = 100_000,
+    total_data = 100_000_000,
     lr=1e-3,
     save_every=5,
     checkpoint_path="checkpoints/model"
@@ -34,6 +36,8 @@ def main(
         save_every: Save checkpoint every N iterations
         checkpoint_path: Path prefix for saving models
     """
+
+    print(f"Will train on cuda: {torch.cuda.is_available()}")
     
     # Initialize network
     network = ValueNetwork()
@@ -52,7 +56,9 @@ def main(
         print(f"\n[1/2] Generating training data...")
         training_data = run_parallel_actors(
             num_workers=num_workers,
+            per_round_data=per_round_data,
             batch_size=batch_size,
+            total_data=total_data,
             network=network
         )
         print(f"Generated data shape: {training_data.shape}")
@@ -89,15 +95,17 @@ if __name__ == "__main__":
     
     # Create checkpoint directory
     os.makedirs("checkpoints", exist_ok=True)
-    
+
     network, losses = main(
-        num_iterations=10,
+        num_iterations=20,
         num_workers=4,
-        batch_size=500,
+        batch_size=5_000,
         train_epochs=5,
-        train_batch_size=256,
+        train_batch_size=100_000,
+        per_round_data=1_000_000,
+        total_data=120_000_000,
         lr=1e-3,
-        save_every=5
+        save_every=5,
     )
     
     # Save final model
